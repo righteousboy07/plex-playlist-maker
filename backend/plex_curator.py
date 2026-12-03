@@ -4573,9 +4573,20 @@ def cmd_doctor(args):
 # CLI
 # ---------------------------------------------------------------------------
 
+def cmd_duplicate_scan(args):
+    from duplicate_scan import scan
+    result = scan(args.folder, recursive=not args.no_recursive, ffprobe=find_media_tool("ffprobe"))
+    print(json.dumps(result, indent=2))
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="plex-curator", description="Local Plex playlist and channel curator.")
     sp = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sp.add_parser("duplicate-scan", help="Read-only duplicate and media version discovery")
+    p.add_argument("folder")
+    p.add_argument("--no-recursive", action="store_true")
+    p.set_defaults(func=cmd_duplicate_scan)
 
     p = sp.add_parser("setup"); p.add_argument("--force", action="store_true"); p.set_defaults(func=cmd_setup)
     p = sp.add_parser("config"); p.set_defaults(func=cmd_config)
