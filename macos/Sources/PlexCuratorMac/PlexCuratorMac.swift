@@ -797,6 +797,60 @@ struct MediaOrganizerResponse: Codable {
 }
 
 
+struct DuplicateScanRequest: Encodable {
+    let path: String
+    let recursive: Bool
+}
+
+struct DuplicateQuality: Decodable {
+    let width: Int
+    let height: Int
+    let codec: String?
+    let hdr: Bool
+    let audioChannels: Int
+    let audioLanguages: [String]
+    let duration: Double
+}
+
+struct DuplicateFile: Decodable, Identifiable {
+    var id: String { path }
+    let path: String
+    let bytes: Int64
+    let quality: DuplicateQuality?
+}
+
+struct DuplicateGroup: Decodable {
+    let kind: String
+    let files: [DuplicateFile]
+    let potentialBytes: Int64?
+    let suggestedKeep: String?
+    let reason: String?
+}
+
+struct DuplicateScanIssue: Decodable {
+    let path: String
+    let error: String
+}
+
+struct DuplicateScanResult: Decodable {
+    let root: String
+    let scanned: Int
+    let ffprobeAvailable: Bool
+    let groups: [DuplicateGroup]
+    let errors: [DuplicateScanIssue]
+}
+
+struct DuplicateScanJob: Decodable {
+    let id: String
+    let status: String
+    let phase: String
+    let current: Int
+    let total: Int?
+    let result: DuplicateScanResult?
+    let error: String?
+    var active: Bool { ["queued", "running", "cancelling"].contains(status) }
+}
+
 struct ArchiveImportStatus: Codable {
     let available: Bool
     let extractor: String?
@@ -1496,6 +1550,19 @@ final class APIClient {
             method: "POST",
             body: body
         )
+    }
+
+    func startDuplicateScan(path: String, recursive: Bool) async throws -> DuplicateScanJob {
+        let body = try encoder.encode(DuplicateScanRequest(path: path, recursive: recursive))
+        return try await request("/api/v1/media-organizer/duplicate-jobs", method: "POST", body: body, authenticated: true)
+    }
+
+    func duplicateScanStatus(id: String) async throws -> DuplicateScanJob {
+        try await request("/api/v1/media-organizer/duplicate-jobs/\(id)", authenticated: true)
+    }
+
+    func cancelDuplicateScan(id: String) async throws -> DuplicateScanJob {
+        try await request("/api/v1/media-organizer/duplicate-jobs/\(id)/cancel", method: "POST", authenticated: true)
     }
 
     func archiveImportStatus() async throws -> ArchiveImportStatus {
@@ -5282,6 +5349,10 @@ struct MediaOrganizerView: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
+                NavigationLink(destination: DuplicateScanView()) {
+                    Label("Duplicates & Quality", systemImage: "square.on.square")
+                }
+                .buttonStyle(.bordered)
                 NavigationLink(destination: ArchiveImportView()) {
                     Label("Import RAR Archives", systemImage: "archivebox")
                 }
@@ -5921,6 +5992,201 @@ struct MediaOrganizerView: View {
     }
 }
 
+
+struct DuplicateScanView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var folder = ""
+    @State private var recursive = true
+    @State private var job: DuplicateScanJob?
+    @State private var busy = false
+    @State private var cancelling = false
+    @State private var issue: String?
+    @State private var filter = "all"
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Duplicates & Quality").font(.largeTitle.bold())
+                Text("Compare exact copies and possible alternate-quality versions. This scan never moves or deletes files.")
+                    .foregroundColor(.secondary)
+                GroupBox("1 · Select Media Folder") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            TextField("Media folder", text: $folder)
+                                .disabled(busy || job?.active == true || BuildFlavor.current.isAppStore)
+                            Button("Browse…") { chooseFolder() }
+                                .disabled(busy || job?.active == true)
+                        }
+                        Toggle("Scan subfolders recursively", isOn: $recursive)
+                            .disabled(busy || job?.active == true)
+                        HStack {
+                            Button("Scan for Duplicates") { Task { await start() } }
+                                .buttonStyle(.borderedProminent)
+                                .tint(PlexTheme.accent)
+                                .disabled(busy || job?.active == true || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if let job, job.active {
+                                Button("Cancel Scan") { Task { await cancel() } }
+                                    .disabled(cancelling || job.status == "cancelling")
+                                Button("Refresh Status") { Task { await poll() } }
+                                    .disabled(busy)
+                            }
+                        }
+                    }.padding(4)
+                }
+                if let job {
+                    GroupBox("2 · Scan Progress") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("\(job.status.capitalized) — \(job.phase.capitalized)")
+                                .font(.headline)
+                            if job.active {
+                                if let total = job.total, total > 0 {
+                                    ProgressView(value: Double(min(job.current, total)), total: Double(total))
+                                    Text("\(job.current) of \(total) files").font(.caption)
+                                } else {
+                                    ProgressView()
+                                    Text("\(job.current) files processed").font(.caption)
+                                }
+                            }
+                            if let error = job.error { Text(error).foregroundColor(.red).textSelection(.enabled) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let result = job.result { results(result) }
+                }
+                if let issue { Text(issue).foregroundColor(.red).textSelection(.enabled) }
+            }
+            .padding(24)
+            .frame(maxWidth: 1100, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .background(PlexTheme.pageBackground)
+        .groupBoxStyle(PlexCardGroupBoxStyle())
+        .navigationTitle("Duplicates & Quality")
+    }
+
+    private func results(_ result: DuplicateScanResult) -> some View {
+        let visible = result.groups.enumerated().filter { filter == "all" || $0.element.kind == filter }
+        return GroupBox("3 · Review Results") {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("\(result.scanned) files scanned · \(result.groups.count) candidate groups")
+                    .font(.headline)
+                Text("Exact-copy potential savings (logical file size): \(size(result.groups.compactMap { $0.potentialBytes }.reduce(0, +)))")
+                if !result.ffprobeAvailable {
+                    Text("ffprobe is unavailable. Quality comparisons are limited to filename matches; no preferred version is suggested.")
+                        .foregroundColor(.orange)
+                }
+                Picker("Show", selection: $filter) {
+                    Text("All").tag("all")
+                    Text("Exact copies").tag("exact")
+                    Text("Possible versions").tag("possible_version")
+                }.pickerStyle(.segmented)
+                if visible.isEmpty { Text("No matching candidate groups.").foregroundColor(.secondary) }
+                ForEach(visible, id: \.offset) { entry in
+                    groupCard(entry.element)
+                }
+                if !result.errors.isEmpty {
+                    DisclosureGroup("Scan issues (\(result.errors.count))") {
+                        ForEach(Array(result.errors.enumerated()), id: \.offset) { entry in
+                            Text("\(entry.element.path): \(entry.element.error)")
+                                .font(.caption).textSelection(.enabled)
+                        }
+                    }
+                }
+                Text("A file can appear in both categories. Verify editions, subtitles, audio and Plex references before removing anything.")
+                    .font(.caption).foregroundColor(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func groupCard(_ group: DuplicateGroup) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(group.kind == "exact" ? "Exact content match" : "Possible same-title version")
+                .font(.headline)
+            if let savings = group.potentialBytes { Text("Potential savings: \(size(savings))").font(.caption) }
+            if let reason = group.reason { Text(reason).font(.caption).foregroundColor(.secondary) }
+            ForEach(group.files) { file in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(URL(fileURLWithPath: file.path).lastPathComponent).fontWeight(.semibold)
+                        Spacer()
+                        if group.suggestedKeep == file.path { Text("Higher-resolution candidate").font(.caption).foregroundColor(.secondary) }
+                        Text(size(file.bytes)).font(.caption)
+                    }
+                    Text(file.path).font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                    if let q = file.quality {
+                        Text("\(q.width) × \(q.height) · \(q.codec ?? "Unknown codec") · \(q.hdr ? "HDR" : "HDR not detected") · \(q.audioChannels) audio channels")
+                            .font(.caption)
+                        Text("Audio: \(q.audioLanguages.joined(separator: ", ")) · Runtime: \(Int(q.duration / 60)) min")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PlexTheme.softFill, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }.padding(12).background(PlexTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            folder = try SecurityScopedMediaAccess.shared.authorize(url)
+            issue = nil
+        } catch { issue = error.localizedDescription }
+    }
+
+    @MainActor private func start() async {
+        guard !busy, job?.active != true else { return }
+        busy = true
+        issue = nil
+        job = nil
+        defer { busy = false }
+        do {
+            let path = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+            if BuildFlavor.current.isAppStore {
+                guard SecurityScopedMediaAccess.shared.isAuthorized(path: path) else {
+                    issue = "Choose the folder using Browse to grant access."
+                    return
+                }
+                try await AppStoreBackendRuntime.shared.reloadMediaFolderAccess()
+            }
+            job = try await model.api.startDuplicateScan(path: path, recursive: recursive)
+            await pollWhileActive()
+        } catch { issue = error.localizedDescription }
+    }
+
+    @MainActor private func poll() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        issue = nil
+        do { await pollWhileActive() }
+    }
+
+    @MainActor private func pollWhileActive() async {
+        do {
+            while let current = job, current.active {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                job = try await model.api.duplicateScanStatus(id: current.id)
+            }
+        } catch { issue = error.localizedDescription }
+    }
+
+    @MainActor private func cancel() async {
+        guard let current = job, current.active, !cancelling else { return }
+        cancelling = true
+        defer { cancelling = false }
+        do {
+            _ = try await model.api.cancelDuplicateScan(id: current.id)
+            if !busy { await poll() }
+        } catch { issue = error.localizedDescription }
+    }
+}
 
 struct ArchiveImportView: View {
     @EnvironmentObject var model: AppModel
