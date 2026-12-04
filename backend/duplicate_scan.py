@@ -1,6 +1,7 @@
 """Read-only duplicate and version candidate discovery."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -68,11 +69,14 @@ def probe(path, ffprobe):
         data = json.loads(run.stdout)
         video = next(s for s in data["streams"] if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic"))
         audio = [s for s in data["streams"] if s.get("codec_type") == "audio"]
+        duration = float(data["format"]["duration"])
+        if not math.isfinite(duration) or duration <= 0:
+            return None
         return {"width": int(video["width"]), "height": int(video["height"]),
                 "codec": video.get("codec_name"), "hdr": video.get("color_transfer") in {"smpte2084", "arib-std-b67"},
                 "audio_channels": max((int(s.get("channels", 0)) for s in audio), default=0),
                 "audio_languages": sorted({s.get("tags", {}).get("language", "unknown") for s in audio}),
-                "duration": float(data["format"]["duration"])}
+                "duration": duration}
     except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
         return None
 
@@ -88,7 +92,10 @@ def scan(folder, recursive=True, ffprobe=None, progress=None, cancel_check=None)
     if not root.is_dir():
         raise ValueError("Select a directory")
     entries, errors = [], []
-    for directory, dirs, names in os.walk(root, followlinks=False):
+    def walk_error(exc):
+        errors.append({"path": str(exc.filename or root), "error": str(exc)})
+
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=walk_error):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(directory) / d).is_symlink()) if recursive else []
         check_cancel(cancel_check)
         for name in sorted(names):
@@ -104,6 +111,7 @@ def scan(folder, recursive=True, ffprobe=None, progress=None, cancel_check=None)
                 errors.append({"path": str(path), "error": str(exc)})
     sizes, titles = defaultdict(list), defaultdict(list)
     for item in entries:
+        check_cancel(cancel_check)
         sizes[item["bytes"]].append(item)
         key = identity(Path(item["path"]))
         if key:
