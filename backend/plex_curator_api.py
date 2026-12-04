@@ -188,6 +188,13 @@ class WishlistDefinitionRequest(BaseModel):
 class WishlistImportRequest(BaseModel):
     playlist_names: list[str] = Field(default_factory=list, max_length=200)
 
+class PlaylistCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    rating_keys: list[int] = Field(min_length=1, max_length=500)
+
+class PlaylistAddRequest(BaseModel):
+    rating_keys: list[int] = Field(min_length=1, max_length=500)
+
 class PlaylistRenameRequest(BaseModel):
     current_name: str = Field(min_length=1, max_length=120)
     new_name: str = Field(min_length=1, max_length=120)
@@ -2188,6 +2195,78 @@ def playlists():
         })
     return {"playlists": result}
 
+def playlist_summary(playlist):
+    updated = getattr(playlist, "updatedAt", None)
+    return {
+        "title": playlist.title,
+        "item_count": getattr(playlist, "leafCount", None),
+        "rating_key": str(getattr(playlist, "ratingKey", "") or ""),
+        "playlist_type": getattr(playlist, "playlistType", None),
+        "smart": bool(getattr(playlist, "smart", False)),
+        "updated_at": updated.isoformat() if updated else None,
+    }
+
+
+def playlist_media_family(item):
+    return {"movie": "video", "episode": "video", "clip": "video",
+            "track": "audio", "photo": "photo"}.get(getattr(item, "type", None))
+
+
+def resolve_playlist_media(plex, keys, expected=None):
+    items = []
+    family = expected
+    for key in dict.fromkeys(keys):
+        if key <= 0:
+            raise HTTPException(status_code=422, detail="Invalid media key.")
+        try:
+            item = plex.fetchItem(key)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Media {key} could not be loaded.") from exc
+        kind = playlist_media_family(item)
+        if not kind or (family and family != kind):
+            raise HTTPException(status_code=422, detail="Choose compatible media of one playlist type.")
+        family = kind
+        items.append(item)
+    return items
+
+
+@app.get("/api/v1/playlist/media-search")
+def playlist_media_search(q: str = Query(min_length=1, max_length=120)):
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="Enter a search term.")
+    plex = core.connect()
+    items = plex.search(query, limit=100)
+    return {"items": [serialize_item(item) for item in items if playlist_media_family(item)]}
+
+
+@app.post("/api/v1/playlist")
+def playlist_create(request: PlaylistCreateRequest, _authorized: bool = Depends(require_api_key)):
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Enter a playlist name.")
+    plex = core.connect()
+    if core.find_playlist(plex, name):
+        raise HTTPException(status_code=409, detail="A playlist with that name already exists.")
+    items = resolve_playlist_media(plex, request.rating_keys)
+    created = plex.createPlaylist(name, items=items)
+    return {"ok": True, "playlist": playlist_summary(created)}
+
+
+@app.post("/api/v1/playlist/add-items")
+def playlist_add_items(request: PlaylistAddRequest, name: str = Query(min_length=1),
+                       _authorized: bool = Depends(require_api_key)):
+    plex = core.connect()
+    playlist = core.find_playlist(plex, name)
+    if not playlist:
+        raise HTTPException(status_code=404, detail="Playlist not found.")
+    if getattr(playlist, "smart", False):
+        raise HTTPException(status_code=422, detail="Smart playlists cannot be edited manually.")
+    items = resolve_playlist_media(plex, request.rating_keys, getattr(playlist, "playlistType", None))
+    playlist.addItems(items)
+    return {"ok": True, "title": playlist.title}
+
+
 @app.put("/api/v1/playlist")
 def playlist_rename(
     request: PlaylistRenameRequest,
@@ -2202,26 +2281,13 @@ def playlist_rename(
     new_name = request.new_name.strip()
     if core.find_playlist(plex, new_name):
         raise HTTPException(status_code=409, detail=f'Playlist "{new_name}" already exists.')
-    items = list(playlist.items())
+    if not new_name:
+        raise HTTPException(status_code=422, detail="Enter a playlist name.")
     try:
-        created = plex.createPlaylist(new_name, items=items)
-        playlist.delete()
+        playlist.editTitle(new_name)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    return {
-        "ok": True,
-        "playlist": {
-            "title": created.title,
-            "item_count": len(items),
-            "rating_key": str(getattr(created, "ratingKey", "") or ""),
-            "playlist_type": getattr(created, "playlistType", None),
-            "smart": bool(getattr(created, "smart", False)),
-            "updated_at": (
-                getattr(created, "updatedAt", None).isoformat()
-                if getattr(created, "updatedAt", None) else None
-            ),
-        },
-    }
+    return {"ok": True, "playlist": playlist_summary(playlist)}
 
 @app.delete("/api/v1/playlist")
 def playlist_delete(
