@@ -148,6 +148,19 @@ struct PlaylistDetailResponse: Codable {
     let items: [MediaItem]
 }
 
+struct PlaylistMediaSearchResponse: Decodable {
+    let items: [MediaItem]
+}
+
+struct PlaylistCreateRequest: Encodable {
+    let name: String
+    let ratingKeys: [Int]
+}
+
+struct PlaylistAddRequest: Encodable {
+    let ratingKeys: [Int]
+}
+
 struct PlaylistRenameRequest: Encodable {
     let currentName: String
     let newName: String
@@ -1212,6 +1225,27 @@ final class APIClient {
         return response.playlists
     }
 
+    func searchPlaylistMedia(_ query: String) async throws -> [MediaItem] {
+        var components = URLComponents()
+        components.path = "/api/v1/playlist/media-search"
+        components.queryItems = [URLQueryItem(name: "q", value: query)]
+        let response: PlaylistMediaSearchResponse = try await request(components.string ?? components.path)
+        return response.items
+    }
+
+    func createPlaylist(name: String, ratingKeys: [Int]) async throws {
+        let body = try encoder.encode(PlaylistCreateRequest(name: name, ratingKeys: ratingKeys))
+        let _: PlaylistMutationResponse = try await request("/api/v1/playlist", method: "POST", body: body, authenticated: true)
+    }
+
+    func addPlaylistItems(name: String, ratingKeys: [Int]) async throws {
+        var components = URLComponents()
+        components.path = "/api/v1/playlist/add-items"
+        components.queryItems = [URLQueryItem(name: "name", value: name)]
+        let body = try encoder.encode(PlaylistAddRequest(ratingKeys: ratingKeys))
+        let _: PlaylistMutationResponse = try await request(components.string ?? components.path, method: "POST", body: body, authenticated: true)
+    }
+
     func renamePlaylist(currentName: String, newName: String) async throws -> PlaylistSummary {
         let body = try encoder.encode(PlaylistRenameRequest(currentName: currentName, newName: newName))
         let response: PlaylistMutationResponse = try await request(
@@ -2189,6 +2223,8 @@ final class AppModel: ObservableObject {
     @Published var log: LogResponse?
     @Published var automationJobs: [AutomationJob] = []
     @Published var playlists: [PlaylistSummary] = []
+    @Published var playlistLoading = false
+    @Published var playlistLoadError: String?
     @Published var schedules: [ScheduleSummary] = []
     @Published var mediaOrganizer: MediaOrganizerResponse?
     @Published var mediaOrganizerScanJob: MediaOrganizerScanJob?
@@ -2601,11 +2637,14 @@ final class AppModel: ObservableObject {
     }
 
     func loadPlaylists() async {
+        guard !playlistLoading else { return }
+        playlistLoading = true
+        defer { playlistLoading = false }
         do {
             playlists = try await api.playlists()
-            error = nil
+            playlistLoadError = nil
         } catch {
-            self.error = error.localizedDescription
+            playlistLoadError = error.localizedDescription
         }
     }
 
@@ -7294,6 +7333,7 @@ struct ScheduleTimelineRow: View {
 
 struct PlaylistsView: View {
     @EnvironmentObject var model: AppModel
+    @State private var showCreatePlaylist = false
     @State private var searchText = ""
     @State private var filterMode = 0
     @State private var sortMode = 0
@@ -7391,6 +7431,47 @@ struct PlaylistsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            HStack {
+                Text("Playlists").font(.title2.bold())
+                Spacer()
+                Button { Task { await model.loadPlaylists() } } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.playlistLoading)
+                Button { showCreatePlaylist = true } label: {
+                    Label("New Playlist", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding()
+            HStack {
+                TextField("Search playlists", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                Picker("Filter", selection: $filterMode) {
+                    Text("All").tag(0)
+                    Text("Managed").tag(1)
+                    Text("Interstitial").tag(2)
+                    Text("Smart").tag(3)
+                    Text("Empty").tag(4)
+                }
+                .frame(width: 150)
+                Picker("Sort", selection: $sortMode) {
+                    Text("Name").tag(0)
+                    Text("Most Items").tag(1)
+                    Text("Recently Updated").tag(2)
+                }
+                .frame(width: 170)
+            }
+            .padding(.horizontal)
+            if let error = model.playlistLoadError {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle")
+                    Text(error).font(.callout).textSelection(.enabled)
+                    Spacer()
+                    Button("Retry") { Task { await model.loadPlaylists() } }
+                }
+                .padding()
+            }
             HStack(spacing: 12) {
                 playlistMetric("TOTAL", model.playlists.count)
                 playlistMetric("MANAGED", model.playlists.filter { managedOutputNames.contains($0.title) }.count)
@@ -7403,6 +7484,24 @@ struct PlaylistsView: View {
 
             Divider()
 
+            if model.playlistLoading && model.playlists.isEmpty {
+                ProgressView("Loading Plex playlists…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredPlaylists.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "rectangle.stack").font(.largeTitle)
+                    Text(model.playlistLoadError != nil ? "Unable to load playlists" : model.playlists.isEmpty ? "No playlists found" : "No matching playlists")
+                        .font(.headline)
+                    Text(model.playlists.isEmpty ? "Refresh your Plex connection or create a playlist." : "Clear the search or change the filter.")
+                        .foregroundColor(.secondary)
+                    if model.playlists.isEmpty {
+                        Button("Create Playlist") { showCreatePlaylist = true }
+                    } else {
+                        Button("Clear Filters") { searchText = ""; filterMode = 0 }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
             List(filteredPlaylists) { playlist in
                 HStack(spacing: 10) {
                     NavigationLink(destination: PlaylistDetailView(playlist: playlist)) {
@@ -7460,6 +7559,11 @@ struct PlaylistsView: View {
                 }
             }
             .listStyle(InsetListStyle())
+            }
+        }
+        .sheet(isPresented: $showCreatePlaylist) {
+            PlaylistMediaPicker(playlistName: nil) { await model.loadPlaylists() }
+                .environmentObject(model)
         }
         .navigationTitle("Playlists")
         .tint(PlexTheme.accent)
@@ -7489,9 +7593,7 @@ struct PlaylistsView: View {
             }
         }
         .task {
-            if model.playlists.isEmpty {
-                await model.loadPlaylists()
-            }
+            await model.loadPlaylists()
             if model.schedules.isEmpty {
                 await model.loadSchedules()
             }
@@ -7535,6 +7637,103 @@ struct PlaylistsView: View {
     }
 }
 
+struct PlaylistMediaPicker: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let playlistName: String?
+    let onSaved: () async -> Void
+    @State private var name = ""
+    @State private var query = ""
+    @State private var results: [MediaItem] = []
+    @State private var selection: [MediaItem] = []
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(playlistName == nil ? "Create Playlist" : "Add Media").font(.title2.bold())
+            if playlistName == nil {
+                TextField("Playlist name", text: $name).textFieldStyle(.roundedBorder)
+            }
+            HStack {
+                TextField("Search Plex media", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Task { await search() } }
+                Button("Search") { Task { await search() } }
+                    .disabled(busy || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let error { Text(error).foregroundColor(.red).textSelection(.enabled) }
+            if busy { ProgressView() }
+            List(results) { item in
+                Button {
+                    if let index = selection.firstIndex(where: { $0.ratingKey == item.ratingKey }) {
+                        selection.remove(at: index)
+                    } else { selection.append(item) }
+                } label: {
+                    HStack {
+                        Image(systemName: selection.contains(where: { $0.ratingKey == item.ratingKey }) ? "checkmark.circle.fill" : "circle")
+                        Text(item.displayTitle)
+                        Spacer()
+                        Text(item.type ?? "").foregroundColor(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(Int(item.ratingKey) == nil || busy)
+            }
+            Text("\(selection.count) selected")
+            if !selection.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        ForEach(selection) { item in
+                            HStack {
+                                Text(item.displayTitle)
+                                Spacer()
+                                Button("Remove") { selection.removeAll { $0.ratingKey == item.ratingKey } }
+                                    .disabled(busy)
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 100)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.disabled(busy)
+                Button(playlistName == nil ? "Create" : "Add Selected") { Task { await save() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || selection.isEmpty || (playlistName == nil && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 540, minHeight: 480)
+    }
+
+    private func search() async {
+        guard !busy, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        error = nil
+        do { results = try await model.api.searchPlaylistMedia(query) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func save() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        error = nil
+        do {
+            let keys = selection.compactMap { Int($0.ratingKey) }
+            if let playlistName {
+                try await model.api.addPlaylistItems(name: playlistName, ratingKeys: keys)
+            } else {
+                try await model.api.createPlaylist(name: name, ratingKeys: keys)
+            }
+            await onSaved()
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
 struct PlaylistDetailView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -7553,6 +7752,7 @@ struct PlaylistDetailView: View {
     @State private var copyName = ""
     @State private var itemPendingRemoval: MediaItem?
     @State private var mutatingPlaylistItemId: Int?
+    @State private var showAddMedia = false
 
     private var items: [MediaItem] {
         detail?.items ?? []
@@ -7750,6 +7950,22 @@ struct PlaylistDetailView: View {
             }
         }
         .navigationTitle(playlist.title)
+        .safeAreaInset(edge: .top) {
+            HStack {
+                Button("Reload") { Task { await load() } }
+                Button("Add Media") { showAddMedia = true }.disabled(playlist.smart)
+                Button("Rename") { renameText = playlist.title; showRename = true }.disabled(playlist.smart)
+                Button("Duplicate") { copyName = playlist.title + " Copy"; showCopy = true }.disabled(playlist.smart || items.isEmpty)
+                Spacer()
+                Button("Delete Playlist", role: .destructive) { confirmDelete = true }
+            }.padding().background(.bar)
+        }
+        .sheet(isPresented: $showAddMedia) {
+            PlaylistMediaPicker(playlistName: playlist.title) {
+                await load()
+                await model.loadPlaylists()
+            }.environmentObject(model)
+        }
         .sheet(isPresented: $showCopy) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Save As New Playlist").font(.title2.bold())
