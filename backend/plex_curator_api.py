@@ -1221,6 +1221,85 @@ def media_organizer_scan_job_cancel(
         job["updated_at"] = _iso_now()
         return _media_scan_job_payload(job)
 
+class DuplicateScanRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    recursive: bool = True
+
+
+_duplicate_jobs = {}
+_duplicate_lock = threading.Lock()
+
+
+def _duplicate_job_snapshot(job):
+    return {key: value for key, value in job.items() if key != "cancel_event"}
+
+
+def _run_duplicate_job(job_id, path, recursive, event):
+    from duplicate_scan import scan, ScanCancelled
+
+    def progress(phase, current, total):
+        with _duplicate_lock:
+            job = _duplicate_jobs[job_id]
+            job.update(phase=phase, current=current, total=total)
+            if not event.is_set():
+                job["status"] = "running"
+
+    try:
+        result = scan(path, recursive=recursive, ffprobe=core.find_media_tool("ffprobe"),
+                      progress=progress, cancel_check=event.is_set)
+        with _duplicate_lock:
+            job = _duplicate_jobs[job_id]
+            if event.is_set():
+                job.update(status="cancelled", phase="cancelled")
+            else:
+                job.update(status="completed", phase="complete", result=result)
+    except ScanCancelled:
+        with _duplicate_lock:
+            _duplicate_jobs[job_id].update(status="cancelled", phase="cancelled")
+    except Exception as exc:
+        with _duplicate_lock:
+            _duplicate_jobs[job_id].update(status="failed", phase="failed", error=str(exc))
+
+
+@app.post("/api/v1/media-organizer/duplicate-jobs")
+def duplicate_job_start(request: DuplicateScanRequest, _authorized: bool = Depends(require_api_key)):
+    with _duplicate_lock:
+        if any(job["status"] in {"queued", "running", "cancelling"} for job in _duplicate_jobs.values()):
+            raise HTTPException(status_code=409, detail="A duplicate scan is already active.")
+        while len(_duplicate_jobs) >= 5:
+            _duplicate_jobs.pop(next(iter(_duplicate_jobs)))
+        job_id = uuid.uuid4().hex
+        event = threading.Event()
+        job = dict(id=job_id, status="queued", phase="queued", current=0, total=None,
+                   result=None, error=None, cancel_event=event)
+        _duplicate_jobs[job_id] = job
+        snapshot = _duplicate_job_snapshot(job)
+    threading.Thread(target=_run_duplicate_job,
+                     args=(job_id, request.path, request.recursive, event), daemon=True).start()
+    return snapshot
+
+
+@app.get("/api/v1/media-organizer/duplicate-jobs/{job_id}")
+def duplicate_job_status(job_id: str, _authorized: bool = Depends(require_api_key)):
+    with _duplicate_lock:
+        job = _duplicate_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Duplicate scan not found.")
+        return _duplicate_job_snapshot(job)
+
+
+@app.post("/api/v1/media-organizer/duplicate-jobs/{job_id}/cancel")
+def duplicate_job_cancel(job_id: str, _authorized: bool = Depends(require_api_key)):
+    with _duplicate_lock:
+        job = _duplicate_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Duplicate scan not found.")
+        if job["status"] in {"queued", "running", "cancelling"}:
+            job["cancel_event"].set()
+            job["status"] = "cancelling"
+        return _duplicate_job_snapshot(job)
+
+
 @app.get("/api/v1/media-organizer/archive-import/status")
 def archive_import_status():
     extractor = core.rar_extractor()
