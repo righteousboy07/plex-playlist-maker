@@ -1815,3 +1815,14 @@ def test_media_review_uses_native_preview_when_ffmpeg_is_missing(tmp_path, monke
     assert len(result["frames"]) == 1
     assert result["frames"][0]["id"] == "abc123/frame-1.jpg"
     assert result["frames"][0]["timestamp_seconds"] == 10.0
+
+
+def test_ping_through_real_asgi_request():
+    from fastapi.testclient import TestClient
+
+    with TestClient(api.app) as client:
+        for _ in range(2):
+            response = client.get("/api/v1/ping")
+            assert response.status_code == 200
+            assert response.json()["ok"] is True
+            assert response.json()["api_version"] == api.API_VERSION

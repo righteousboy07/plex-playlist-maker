@@ -204,3 +204,49 @@ def test_playlist_copy_selection_preserves_source_order(monkeypatch):
     assert result["ok"] is True
     assert result["playlist"]["item_count"] == 2
     assert [item.playlistItemID for item in plex.created[0][1]] == [11, 13]
+
+
+def test_create_playlist_preserves_selection_order(monkeypatch):
+    plex = FakePlex()
+    plex.fetchItem = lambda key: SimpleNamespace(ratingKey=key, type="movie")
+    monkeypatch.setattr(core, "connect", lambda: plex)
+    monkeypatch.setattr(core, "find_playlist", lambda *_: None)
+    result = api.playlist_create(api.PlaylistCreateRequest(name=" Movie Night ", rating_keys=[3, 1, 3]), True)
+    assert result["ok"]
+    assert plex.created[0][0] == "Movie Night"
+    assert [item.ratingKey for item in plex.created[0][1]] == [3, 1]
+
+
+def test_create_playlist_rejects_mixed_media(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    plex = FakePlex()
+    plex.fetchItem = lambda key: SimpleNamespace(type="movie" if key == 1 else "track")
+    monkeypatch.setattr(core, "connect", lambda: plex)
+    monkeypatch.setattr(core, "find_playlist", lambda *_: None)
+    with pytest.raises(HTTPException) as exc:
+        api.playlist_create(api.PlaylistCreateRequest(name="Mixed", rating_keys=[1, 2]), True)
+    assert exc.value.status_code == 422
+    assert not plex.created
+
+
+def test_add_playlist_items_rejects_smart_playlist(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    monkeypatch.setattr(core, "connect", lambda: FakePlex())
+    monkeypatch.setattr(core, "find_playlist", lambda *_: FakePlaylist(smart=True))
+    with pytest.raises(HTTPException) as exc:
+        api.playlist_add_items(api.PlaylistAddRequest(rating_keys=[1]), "Smart", True)
+    assert exc.value.status_code == 422
+
+
+def test_rename_preserves_existing_playlist_identity(monkeypatch):
+    playlist = FakePlaylist()
+    playlist.editTitle = lambda title: setattr(playlist, "title", title)
+    plex = FakePlex()
+    monkeypatch.setattr(core, "connect", lambda: plex)
+    monkeypatch.setattr(core, "find_playlist", lambda _, name: playlist if name == "Test Playlist" else None)
+    result = api.playlist_rename(api.PlaylistRenameRequest(current_name="Test Playlist", new_name="Renamed"), True)
+    assert result["playlist"]["rating_key"] == "99"
+    assert result["playlist"]["title"] == "Renamed"
+    assert not plex.created
