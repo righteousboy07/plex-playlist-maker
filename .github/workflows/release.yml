@@ -40,11 +40,13 @@ jobs:
       - name: Package backend
         run: |
           mkdir -p release
+          # Pull-request refs are named N/merge, not a safe filename component.
+          artifact_ref="${GITHUB_REF_NAME//\//-}"
           tar \
             --exclude='backend/.venv' \
             --exclude='backend/__pycache__' \
             --exclude='backend/.pytest_cache' \
-            -czf "release/plex-curator-backend-${GITHUB_REF_NAME}.tar.gz" \
+            -czf "release/plex-curator-backend-${artifact_ref}.tar.gz" \
             backend \
             scripts/install-backend.sh \
             scripts/install-all.sh \
@@ -74,9 +76,10 @@ jobs:
       - name: Package macOS app
         run: |
           mkdir -p release
+          artifact_ref="${GITHUB_REF_NAME//\//-}"
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent \
             "macos/dist/Plex Curator.app" \
-            "release/Plex-Curator-macOS-Apple-Silicon-Standalone-App-${GITHUB_REF_NAME}.zip"
+            "release/Plex-Curator-macOS-Apple-Silicon-Standalone-App-${artifact_ref}.zip"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
