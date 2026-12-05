@@ -10,6 +10,7 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'scripts/build-installer.sh'
+      - 'scripts/package/**'
       - 'scripts/build-universal-installer-dmg.sh'
 
 permissions:
@@ -167,12 +168,12 @@ jobs:
           fi
           bash scripts/build-installer.sh
           shopt -s nullglob
-          packages=(dist/installer/*.pkg)
-          if [[ "${#packages[@]}" -ne 1 ]]; then
+          set -- dist/installer/*.pkg
+          if [[ "$#" -ne 1 ]]; then
             echo "::error::Expected exactly one installer package."
             exit 1
           fi
-          pkg="${packages[0]}"
+          pkg="$1"
           pkgutil --check-signature "$pkg"
           xcrun stapler validate "$pkg"
           spctl --assess --type install --verbose=2 "$pkg"

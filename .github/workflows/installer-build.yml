@@ -49,6 +49,9 @@ jobs:
           python-version: "3.12"
           architecture: ${{ matrix.python_arch }}
 
+      - name: Verify optional signing arguments on macOS Bash
+        run: /bin/bash scripts/package/test-pyinstaller-signing.sh
+
       - name: Build one-click installer
         run: bash scripts/build-installer.sh
 
