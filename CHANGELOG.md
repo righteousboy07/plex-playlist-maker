@@ -2,6 +2,14 @@
 
 This project uses milestone tags for major Plex Curator releases.
 
+## 13.2.27
+
+- Restored visible playlist management controls, refresh, search, sorting, and loading/error states.
+- Added Plex media selection for creating playlists and adding items to existing playlists.
+- Preserved playlist identity during renames and added playlist management regression coverage.
+- Pinned the verified FastAPI, Uvicorn and OpenTelemetry API versions and added an ASGI HTTP smoke test.
+- Includes media duplicate and version scanning improvements merged since the previous release.
+
 ## 13.2.26
 
 - Hardened Wishlist updates against concurrent edits and imports so newer changes are preserved.
