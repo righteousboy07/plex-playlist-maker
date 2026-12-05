@@ -102,7 +102,11 @@ python3 -m venv "$PYENV"
 
 PYINSTALLER="$PYENV/bin/pyinstaller"
 
-"$PYINSTALLER" --noconfirm --clean --onefile \
+# Sign embedded libraries and executables when a Developer ID is configured.
+# The helper avoids empty array expansion under macOS Bash 3.2 + nounset.
+source "$ROOT/scripts/package/pyinstaller-signing.sh"
+
+run_pyinstaller --noconfirm --clean --onefile \
   --name plex-curator \
   --paths "$ROOT/backend" \
   --collect-all plexapi \
@@ -111,7 +115,7 @@ PYINSTALLER="$PYENV/bin/pyinstaller"
   --specpath "$WORK/spec/curator" \
   "$ROOT/backend/plex_curator.py"
 
-"$PYINSTALLER" --noconfirm --clean --onefile \
+run_pyinstaller --noconfirm --clean --onefile \
   --name plex-curator-api \
   --paths "$ROOT/backend" \
   --hidden-import plex_curator \
@@ -125,7 +129,7 @@ PYINSTALLER="$PYENV/bin/pyinstaller"
   --specpath "$WORK/spec/api" \
   "$ROOT/backend/plex-curator-api"
 
-"$PYINSTALLER" --noconfirm --clean --onefile \
+run_pyinstaller --noconfirm --clean --onefile \
   --name plex-curator-launchd \
   --distpath "$BACKEND_DIST" \
   --workpath "$WORK/pyi/launchd" \
