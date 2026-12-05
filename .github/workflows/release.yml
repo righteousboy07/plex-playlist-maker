@@ -5,9 +5,15 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/build-installer.sh'
+      - 'scripts/build-universal-installer-dmg.sh'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   backend:
@@ -34,11 +40,13 @@ jobs:
       - name: Package backend
         run: |
           mkdir -p release
+          # Pull-request refs are named N/merge, not a safe filename component.
+          artifact_ref="${GITHUB_REF_NAME//\//-}"
           tar \
             --exclude='backend/.venv' \
             --exclude='backend/__pycache__' \
             --exclude='backend/.pytest_cache' \
-            -czf "release/plex-curator-backend-${GITHUB_REF_NAME}.tar.gz" \
+            -czf "release/plex-curator-backend-${artifact_ref}.tar.gz" \
             backend \
             scripts/install-backend.sh \
             scripts/install-all.sh \
@@ -68,9 +76,10 @@ jobs:
       - name: Package macOS app
         run: |
           mkdir -p release
+          artifact_ref="${GITHUB_REF_NAME//\//-}"
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent \
             "macos/dist/Plex Curator.app" \
-            "release/Plex-Curator-macOS-Apple-Silicon-Standalone-App-${GITHUB_REF_NAME}.zip"
+            "release/Plex-Curator-macOS-Apple-Silicon-Standalone-App-${artifact_ref}.zip"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -102,8 +111,79 @@ jobs:
           python-version: "3.12"
           architecture: ${{ matrix.python_arch }}
 
+      # Only tagged release builds may use production signing credentials.
+      - name: Import Developer ID identities and notary credentials
+        if: ${{ github.ref_type == 'tag' && vars.MACOS_RELEASE_SIGNING == 'true' }}
+        env:
+          SIGNING_P12_B64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          NOTARY_KEY_B64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for name in SIGNING_P12_B64 SIGNING_P12_PASSWORD NOTARY_KEY_B64 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing signing input: $name"
+              exit 1
+            fi
+          done
+
+          umask 077
+          keychain="$RUNNER_TEMP/plex-release.keychain-db"
+          credential_dir="$(mktemp -d "$RUNNER_TEMP/plex-signing.XXXXXX")"
+          trap 'rm -rf -- "$credential_dir"' EXIT
+          keychain_password="$(openssl rand -hex 32)"
+          printf '%s' "$SIGNING_P12_B64" | /usr/bin/base64 -D > "$credential_dir/signing.p12"
+          printf '%s' "$NOTARY_KEY_B64" | /usr/bin/base64 -D > "$credential_dir/AuthKey.p8"
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$credential_dir/signing.p12" -k "$keychain" -f pkcs12 \
+            -P "$SIGNING_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+
+          xcrun notarytool store-credentials plex-release --keychain "$keychain" \
+            --key "$credential_dir/AuthKey.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID"
+
       - name: Build one-click installer
+        if: ${{ github.ref_type != 'tag' || vars.MACOS_RELEASE_SIGNING != 'true' }}
         run: bash scripts/build-installer.sh
+
+      - name: Build and verify notarized installer
+        if: ${{ github.ref_type == 'tag' && vars.MACOS_RELEASE_SIGNING == 'true' }}
+        env:
+          APP_SIGN_IDENTITY: ${{ vars.MACOS_APP_SIGN_IDENTITY }}
+          PKG_SIGN_IDENTITY: ${{ vars.MACOS_PKG_SIGN_IDENTITY }}
+          APPLE_NOTARY_PROFILE: plex-release
+        run: |
+          set -euo pipefail
+          if [[ "$APP_SIGN_IDENTITY" != "Developer ID Application: "* || "$PKG_SIGN_IDENTITY" != "Developer ID Installer: "* ]]; then
+            echo "::error::Configure both Developer ID signing identity variables."
+            exit 1
+          fi
+          bash scripts/build-installer.sh
+          shopt -s nullglob
+          packages=(dist/installer/*.pkg)
+          if [[ "${#packages[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one installer package."
+            exit 1
+          fi
+          pkg="${packages[0]}"
+          pkgutil --check-signature "$pkg"
+          xcrun stapler validate "$pkg"
+          spctl --assess --type install --verbose=2 "$pkg"
+
+      - name: Remove temporary signing keychain
+        if: ${{ always() && github.ref_type == 'tag' && vars.MACOS_RELEASE_SIGNING == 'true' }}
+        run: |
+          keychain="$RUNNER_TEMP/plex-release.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security delete-keychain "$keychain"
+          fi
 
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -136,6 +216,10 @@ jobs:
           path: dist/universal-installer/*.dmg
 
   release:
+    # Manual runs from branches are build-only; only version tags may publish.
+    if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [backend, macos, installer, universal-installer]
     steps:
@@ -190,24 +274,30 @@ jobs:
           INTEL_PKG="$(basename "$(find release -maxdepth 1 -type f -name 'Plex-Curator-*-macOS-intel.pkg' -print -quit)")"
           APPLE_PKG="$(basename "$(find release -maxdepth 1 -type f -name 'Plex-Curator-*-macOS-apple-silicon.pkg' -print -quit)")"
 
+          DMG_NAME="Plex-Curator-${GITHUB_REF_NAME#v}-macOS-Universal-Installer.dmg"
+          for asset in "$INTEL_PKG" "$APPLE_PKG" "$DMG_NAME"; do
+            [[ -f "release/$asset" ]] || { echo "::error::Missing installer: $asset"; exit 1; }
+          done
+          DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+
           cat > "$RUNNER_TEMP/download-guide.md" <<EOF
           ## Download the correct macOS installer
 
-          **Intel Mac — download:** `$INTEL_PKG`
+          **Intel Mac — download:** [$INTEL_PKG]($DOWNLOAD_URL/$INTEL_PKG)
 
           Use this version for Macs with an Intel processor, including the 2013 Mac Pro and other pre-Apple-Silicon Macs.
 
-          **Easiest option — Universal Installer DMG:** `Plex-Curator-${GITHUB_REF_NAME#v}-macOS-Universal-Installer.dmg`
+          **Easiest option — Universal Installer DMG:** [$DMG_NAME]($DOWNLOAD_URL/$DMG_NAME)
 
           This DMG contains both installers with clear labels and requires no Terminal.
 
-          **Apple Silicon — download:** `$APPLE_PKG`
+          **Apple Silicon — download:** [$APPLE_PKG]($DOWNLOAD_URL/$APPLE_PKG)
 
           Use this version for Macs with an Apple M-series chip (M1, M2, M3, M4, M5, or newer).
 
           Not sure which Mac you have? Choose **Apple menu → About This Mac** and look for **Chip** or **Processor**.
 
-          > For normal installation, use one of the two `.pkg` files above. Other release files are for development, source distribution, or verification.
+          > For normal installation, use one of the two \`.pkg\` files above. Other release files are for development, source distribution, or verification.
 
           ---
           EOF
