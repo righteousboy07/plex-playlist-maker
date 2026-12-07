@@ -2891,19 +2891,55 @@ final class AppModel: ObservableObject {
     }
 }
 
-enum PlexTheme {
-    static let accent = Color(red: 0.96, green: 0.58, blue: 0.10)
-    static let sidebar = Color(red: 0.055, green: 0.085, blue: 0.12)
-    static let sidebarSecondary = Color(red: 0.075, green: 0.115, blue: 0.16)
+enum PlexAppearance: String, CaseIterable, Identifiable {
+    case midnightAmber
+    case slateIvory
+    case system
 
-    // Main content palette: warm porcelain + white surfaces + ink.
-    static let pageBackground = Color(red: 0.965, green: 0.955, blue: 0.935)
-    static let surface = Color.white
-    static let surfaceMuted = Color(red: 0.94, green: 0.935, blue: 0.92)
-    static let contentPrimary = Color(red: 0.08, green: 0.10, blue: 0.13)
-    static let contentSecondary = Color(red: 0.31, green: 0.34, blue: 0.38)
-    static let cardBorder = Color.black.opacity(0.12)
-    static let softFill = Color.black.opacity(0.055)
+    static let preferenceKey = "plexCurator.appearance"
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .midnightAmber: return "Midnight Amber"
+        case .slateIvory: return "Slate & Ivory"
+        case .system: return "System Appearance"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .midnightAmber: return .dark
+        case .slateIvory: return .light
+        case .system: return nil
+        }
+    }
+}
+
+enum PlexTheme {
+    // Dynamic AppKit colors follow the window's native appearance, including sheets.
+    private static func adaptive(light: UInt32, dark: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
+            let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(
+                srgbRed: CGFloat((hex >> 16) & 255) / 255,
+                green: CGFloat((hex >> 8) & 255) / 255,
+                blue: CGFloat(hex & 255) / 255,
+                alpha: 1
+            )
+        }))
+    }
+
+    static let accent = adaptive(light: 0x925A0B, dark: 0xF5B942)
+    static let sidebar = adaptive(light: 0xE7E3DB, dark: 0x101827)
+    static let sidebarSecondary = adaptive(light: 0xDEDAD2, dark: 0x182436)
+    static let pageBackground = adaptive(light: 0xF3F0E9, dark: 0x151F30)
+    static let surface = adaptive(light: 0xFFFCF7, dark: 0x1E2A3D)
+    static let surfaceMuted = adaptive(light: 0xEAE6DE, dark: 0x263449)
+    static let contentPrimary = Color.primary
+    static let contentSecondary = Color.secondary
+    static let cardBorder = adaptive(light: 0xC3C0B9, dark: 0x52647D)
+    static let softFill = adaptive(light: 0xEAE6DE, dark: 0x263449)
 }
 
 // MARK: - App
@@ -2914,11 +2950,13 @@ struct PlexCuratorMacApp: App {
     private var applicationDelegate
 
     @StateObject private var model = AppModel()
+    @AppStorage(PlexAppearance.preferenceKey) private var appearance = PlexAppearance.midnightAmber
 
     var body: some Scene {
         WindowGroup("Plex Curator") {
             RootView()
                 .environmentObject(model)
+                .preferredColorScheme(appearance.colorScheme)
                 .frame(minWidth: 980, minHeight: 650)
                 .task {
                     if BuildFlavor.current.isAppStore {
@@ -3014,7 +3052,6 @@ struct RootView: View {
             .listStyle(SidebarListStyle())
             .frame(minWidth: 230, idealWidth: 240, maxWidth: 270)
             .background(PlexTheme.sidebar)
-            .environment(\.colorScheme, .dark)
 
             DashboardView()
         }
@@ -3036,8 +3073,6 @@ struct RootView: View {
             await checkOnboarding()
         }
         .tint(PlexTheme.accent)
-        .environment(\.colorScheme, .light)
-        .preferredColorScheme(.light)
         .background(PlexTheme.pageBackground)
     }
 
@@ -3188,6 +3223,7 @@ struct OnboardingView: View {
                 Text("Plex server URL")
                     .font(.headline)
                 TextField("http://127.0.0.1:32400", text: $plexURL)
+                    .foregroundColor(.primary)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
             }
 
@@ -3207,6 +3243,7 @@ struct OnboardingView: View {
                 }
 
                 SecureField("Paste your Plex token or X-Plex-Token value", text: $plexToken)
+                    .foregroundColor(.primary)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
 
                 if showTokenHelp {
@@ -3601,7 +3638,6 @@ struct DashboardView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Dashboard")
-        .environment(\.colorScheme, .light)
         .tint(PlexTheme.accent)
         .sheet(isPresented: $showCreateStation) {
             StationCreateView()
@@ -4300,12 +4336,16 @@ struct StationCreateView: View {
             Form {
                 Section("Identity") {
                     TextField("Station ID", text: $stationId)
+                        .foregroundColor(.primary)
                     Text("Lowercase letters, numbers, hyphens, and underscores. This ID is permanent.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     TextField("Name (optional)", text: $name)
+                        .foregroundColor(.primary)
                     TextField("Description", text: $description)
+                        .foregroundColor(.primary)
                     TextField("Plex playlist (optional)", text: $playlist)
+                        .foregroundColor(.primary)
                 }
 
                 Section("Programming") {
@@ -4405,8 +4445,11 @@ struct StationCloneView: View {
             Form {
                 Section("Copy of \(station.name)") {
                     TextField("New station ID", text: $newStationId)
+                        .foregroundColor(.primary)
                     TextField("Name", text: $name)
+                        .foregroundColor(.primary)
                     TextField("Plex playlist", text: $playlist)
+                        .foregroundColor(.primary)
                     Toggle("Enable immediately", isOn: $enabled)
                     Text("The duplicate copies all programming rules, filters, interstitial settings, and runtime-block settings. It starts disabled unless you enable it here.")
                         .font(.caption)
@@ -4742,8 +4785,11 @@ struct StationEditorView: View {
                 if editorSection == 0 {
                 Section("Identity") {
                     TextField("Name", text: $name)
+                        .foregroundColor(.primary)
                     TextField("Description", text: $description)
+                        .foregroundColor(.primary)
                     TextField("Plex playlist", text: $playlist)
+                        .foregroundColor(.primary)
                     Toggle("Enabled", isOn: $enabled)
                 }
 
@@ -4765,7 +4811,9 @@ struct StationEditorView: View {
 
                     HStack {
                         TextField("Year minimum", text: $yearMin)
+                            .foregroundColor(.primary)
                         TextField("Year maximum", text: $yearMax)
+                            .foregroundColor(.primary)
                     }
 
                     Stepper("Episodes per show: \(perShow)", value: $perShow, in: 1...100)
@@ -5075,10 +5123,12 @@ struct StationEditorView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                     TextEditor(text: $includeShows).frame(minHeight: 80)
+                        .foregroundColor(.primary)
                     Text("Included shows")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     TextEditor(text: $excludeShows).frame(minHeight: 80)
+                        .foregroundColor(.primary)
                     Text("Excluded shows")
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -5404,6 +5454,7 @@ struct MediaOrganizerView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         TextField("Source folder", text: $sourcePath)
+                            .foregroundColor(.primary)
                             .disabled(BuildFlavor.current.isAppStore)
                         Button("Browse…") { chooseFolder { sourcePath = $0 } }
                     }
@@ -5422,6 +5473,7 @@ struct MediaOrganizerView: View {
                     if operationMode == "move" {
                         HStack {
                             TextField("Destination folder", text: $destinationPath)
+                                .foregroundColor(.primary)
                                 .disabled(BuildFlavor.current.isAppStore)
                             Button("Browse…") { chooseFolder { destinationPath = $0 } }
                         }
@@ -5479,9 +5531,11 @@ struct MediaOrganizerView: View {
 
                             if showAdvancedRules {
                                 TextField("Preset name", text: $presetName)
+                                    .foregroundColor(.primary)
                                     .textFieldStyle(.roundedBorder)
 
                                 TextField("Preset description (optional)", text: $presetDescription)
+                                    .foregroundColor(.primary)
                                     .textFieldStyle(.roundedBorder)
 
                                 HStack {
@@ -5500,6 +5554,7 @@ struct MediaOrganizerView: View {
                                 }
 
                                 TextEditor(text: $excludePatternsText)
+                                    .foregroundColor(.primary)
                                     .font(.system(.body, design: .monospaced))
                                     .frame(minHeight: 90)
                                     .overlay(
@@ -5693,6 +5748,7 @@ struct MediaOrganizerView: View {
                     .frame(maxWidth: 620)
 
                     TextField("Search files, titles, folders…", text: $organizerSearch)
+                        .foregroundColor(.primary)
                         .textFieldStyle(.roundedBorder)
                 }
 
@@ -6052,6 +6108,7 @@ struct DuplicateScanView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             TextField("Media folder", text: $folder)
+                                .foregroundColor(.primary)
                                 .disabled(busy || job?.active == true || BuildFlavor.current.isAppStore)
                             Button("Browse…") { chooseFolder() }
                                 .disabled(busy || job?.active == true)
@@ -6254,12 +6311,14 @@ struct ArchiveImportView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     TextField("Source folder containing RAR files", text: $sourcePath)
+                        .foregroundColor(.primary)
                         .disabled(BuildFlavor.current.isAppStore)
                     Button("Browse…") { chooseFolder { sourcePath = $0 } }
                 }
 
                 HStack {
                     TextField("Destination folder", text: $destinationPath)
+                        .foregroundColor(.primary)
                         .disabled(BuildFlavor.current.isAppStore)
                     Button("Browse…") { chooseFolder { destinationPath = $0 } }
                 }
@@ -6757,6 +6816,7 @@ struct MediaOrganizerRow: View {
                                 .foregroundColor(.orange)
                         }
                         TextField("Filename title", text: $reviewedTitle)
+                            .foregroundColor(.primary)
                             .textFieldStyle(.roundedBorder)
 
                         HStack {
@@ -7000,6 +7060,7 @@ struct ScheduleDetailView: View {
                     GroupBox("Build Options") {
                         VStack(alignment: .leading, spacing: 10) {
                             TextField("Plex playlist", text: $playlistName)
+                                .foregroundColor(.primary)
                             Toggle("Replace existing playlist", isOn: $replaceExisting)
                             Toggle("Prefer unwatched episodes", isOn: $unwatched)
                             Toggle("Follow Plex watch progress", isOn: $followWatchProgress)
@@ -7242,17 +7303,21 @@ struct ScheduleEditorView: View {
             }
             Form {
                 TextField("Description", text: $description)
+                    .foregroundColor(.primary)
                 TextField("Plex playlist", text: $playlist)
+                    .foregroundColor(.primary)
                 Section("Programming Blocks") {
                     ForEach($blocks) { $block in
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 TextField("Block name", text: $block.name)
+                                    .foregroundColor(.primary)
                                 Button(role: .destructive) { blocks.removeAll { $0.id == block.id } } label: { Image(systemName: "trash") }
                                     .disabled(blocks.count == 1)
                             }
                             Picker("Type", selection: $block.type) { Text("Cartoons").tag("cartoons"); Text("Movie").tag("movie") }
                             TextField("Preset", text: $block.preset)
+                                .foregroundColor(.primary)
                             Stepper("Minutes: \(block.minutes)", value: $block.minutes, in: 1...1440, step: 5)
                             Picker("Seasonal override", selection: $block.seasonal) {
                                 Text("Use default").tag(""); Text("Automatic").tag("auto"); Text("None").tag("none"); Text("Halloween").tag("halloween"); Text("Christmas").tag("christmas")
@@ -7446,6 +7511,7 @@ struct PlaylistsView: View {
             .padding()
             HStack {
                 TextField("Search playlists", text: $searchText)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
                 Picker("Filter", selection: $filterMode) {
                     Text("All").tag(0)
@@ -7654,9 +7720,11 @@ struct PlaylistMediaPicker: View {
             Text(playlistName == nil ? "Create Playlist" : "Add Media").font(.title2.bold())
             if playlistName == nil {
                 TextField("Playlist name", text: $name).textFieldStyle(.roundedBorder)
+                    .foregroundColor(.primary)
             }
             HStack {
                 TextField("Search Plex media", text: $query)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { Task { await search() } }
                 Button("Search") { Task { await search() } }
@@ -7705,6 +7773,9 @@ struct PlaylistMediaPicker: View {
         }
         .padding(20)
         .frame(minWidth: 540, minHeight: 480)
+        .background(PlexTheme.pageBackground)
+        .foregroundColor(.primary)
+        .tint(PlexTheme.accent)
     }
 
     private func search() async {
@@ -7973,6 +8044,7 @@ struct PlaylistDetailView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                 TextField("New playlist name", text: $copyName)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
                 HStack {
                     Spacer()
@@ -7995,11 +8067,15 @@ struct PlaylistDetailView: View {
             }
             .padding(20)
             .frame(width: 440)
+            .background(PlexTheme.pageBackground)
+            .foregroundColor(.primary)
+            .tint(PlexTheme.accent)
         }
         .sheet(isPresented: $showRename) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Rename Playlist").font(.title2.bold())
                 TextField("Playlist name", text: $renameText)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
                 HStack {
                     Spacer()
@@ -8020,6 +8096,9 @@ struct PlaylistDetailView: View {
             }
             .padding(20)
             .frame(width: 420)
+            .background(PlexTheme.pageBackground)
+            .foregroundColor(.primary)
+            .tint(PlexTheme.accent)
         }
         .confirmationDialog(
             "Remove item from \(playlist.title)?",
@@ -8455,6 +8534,7 @@ struct MovieCuratorView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundColor(PlexTheme.contentPrimary)
             TextField(placeholder, text: text)
+                .foregroundColor(.primary)
                 .textFieldStyle(.roundedBorder)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -8840,7 +8920,6 @@ struct WishlistView: View {
         .background(PlexTheme.pageBackground)
         .foregroundColor(PlexTheme.contentPrimary)
         .tint(PlexTheme.accent)
-        .environment(\.colorScheme, .light)
         .groupBoxStyle(PlexCardGroupBoxStyle())
         .searchable(text: $searchText, prompt: "Search selected wishlist")
         .toolbar {
@@ -8858,9 +8937,11 @@ struct WishlistView: View {
                     .font(.title2.bold())
 
                 TextField("Title", text: $editorTitle)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
 
                 TextField("Year (optional)", text: $editorYear)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
 
                 Text("The year helps Plex Curator distinguish titles with the same name.")
@@ -8887,7 +8968,6 @@ struct WishlistView: View {
             .background(PlexTheme.pageBackground)
             .foregroundColor(PlexTheme.contentPrimary)
             .tint(PlexTheme.accent)
-            .environment(\.colorScheme, .light)
         }
         .sheet(isPresented: $settingsPresented) {
             VStack(alignment: .leading, spacing: 16) {
@@ -8895,18 +8975,22 @@ struct WishlistView: View {
                     .font(.title2.bold())
 
                 TextField("Wishlist name", text: $settingsName)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
 
                 TextField("Description", text: $settingsDescription)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
 
                 TextField("Plex library", text: $settingsLibrary)
+                    .foregroundColor(.primary)
                     .textFieldStyle(.roundedBorder)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Plex playlist keywords")
                         .font(.headline)
                     TextField("Example: kids, scary, halloween", text: $settingsKeywords)
+                        .foregroundColor(.primary)
                         .textFieldStyle(.roundedBorder)
                     Text("Any Plex playlist whose name contains one of these keywords can be discovered and imported into this wishlist.")
                         .font(.caption)
@@ -8939,7 +9023,6 @@ struct WishlistView: View {
             .background(PlexTheme.pageBackground)
             .foregroundColor(PlexTheme.contentPrimary)
             .tint(PlexTheme.accent)
-            .environment(\.colorScheme, .light)
         }
         .alert("Delete this wishlist?", isPresented: $confirmDeleteWishlist) {
             Button("Cancel", role: .cancel) {}
@@ -9565,7 +9648,6 @@ struct HealthView: View {
             }
         }
         .navigationTitle("Health")
-        .environment(\.colorScheme, .light)
         .tint(PlexTheme.accent)
         .searchable(text: $searchText, prompt: "Search diagnostics")
         .toolbar {
@@ -10165,6 +10247,7 @@ struct LogsView: View {
 
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
+    @AppStorage(PlexAppearance.preferenceKey) private var appearance = PlexAppearance.midnightAmber
 
     @State private var plexURL = "http://127.0.0.1:32400"
     @State private var plexToken = ""
@@ -10181,6 +10264,20 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                GroupBox("Appearance") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("Color scheme", selection: $appearance) {
+                            ForEach(PlexAppearance.allCases) { option in
+                                Text(option.title).tag(option)
+                            }
+                        }
+                        Text("Changes apply to the entire app, including playlist editors and native dialogs.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 GroupBox("Plex Connection") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
@@ -10197,6 +10294,7 @@ struct SettingsView: View {
                         }
 
                         TextField("Plex server URL", text: $plexURL)
+                            .foregroundColor(.primary)
                             .textFieldStyle(RoundedBorderTextFieldStyle())
 
                         SecureField(
@@ -10205,6 +10303,7 @@ struct SettingsView: View {
                                 : "Plex token",
                             text: $plexToken
                         )
+                        .foregroundColor(.primary)
                         .textFieldStyle(RoundedBorderTextFieldStyle())
 
                         Text("For a local Plex server, the default URL is usually http://127.0.0.1:32400. The token is stored only in ~/.config/plex-curator/.env and is never displayed back in the app.")
@@ -10410,7 +10509,6 @@ struct SettingsView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Settings")
-        .environment(\.colorScheme, .light)
         .tint(PlexTheme.accent)
         .task {
             await loadPlexSettings()
