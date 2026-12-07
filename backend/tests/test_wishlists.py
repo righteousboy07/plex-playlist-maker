@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +47,33 @@ def test_wishlist_migration_preserves_legacy_entries(tmp_path, monkeypatch):
         {"title": "Coraline", "year": 2009},
         {"title": "Monster House", "year": 2006},
     ]
+
+
+def test_concurrent_first_reads_and_create_preserve_wishlists(tmp_path, monkeypatch):
+    _patch_wishlist_paths(tmp_path, monkeypatch)
+    readers = 8
+    start = Barrier(readers + 1, timeout=5)
+
+    def read():
+        start.wait()
+        return api.load_wishlists()
+
+    def create():
+        start.wait()
+        return api.create_wishlist(
+            api.WishlistDefinitionRequest(name="Halloween"),
+            _authorized=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=readers + 1) as executor:
+        reads = [executor.submit(read) for _ in range(readers)]
+        creation = executor.submit(create)
+        assert creation.result()["wishlist"]["id"] == "halloween"
+        for response in reads:
+            assert "kids-scary" in {item["id"] for item in response.result()["wishlists"]}
+
+    data = api.load_wishlists()
+    assert {item["id"] for item in data["wishlists"]} == {"kids-scary", "halloween"}
 
 
 def test_wishlist_create_update_delete(tmp_path, monkeypatch):

@@ -1875,10 +1875,11 @@ def _default_kids_scary_wishlist():
 
 def load_wishlists():
     core.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    if not WISHLISTS_FILE.exists():
-        data = {"version": 1, "wishlists": [_default_kids_scary_wishlist()]}
-        save_wishlists(data)
-        return data
+    with _wishlists_lock:
+        if not WISHLISTS_FILE.exists():
+            data = {"version": 1, "wishlists": [_default_kids_scary_wishlist()]}
+            save_wishlists(data)
+            return data
 
     try:
         data = json.loads(WISHLISTS_FILE.read_text(encoding="utf-8"))
