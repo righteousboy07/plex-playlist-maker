@@ -5,6 +5,7 @@ import argparse
 import csv
 import hashlib
 import fnmatch
+import fcntl
 import json
 import os
 import random
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import sqlite3
 import sys
 from collections import Counter
@@ -313,16 +315,40 @@ SEASONAL_KEYWORDS = {
     "christmas": ["christmas", "xmas", "santa", "holiday", "snow", "reindeer", "mistletoe", "north pole"],
 }
 
+@contextmanager
+def _configuration_lock():
+    # Lock a stable file: replacing the JSON must not replace the locked inode.
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with (CONFIG_DIR / ".configuration.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def edit_configuration():
+    ensure_config()
+    with _configuration_lock():
+        yield
+
+
+def _save_configuration_json(path, data):
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
 def ensure_config():
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     if not PRESETS_FILE.exists():
         PRESETS_FILE.write_text(json.dumps(DEFAULT_MOVIE_PRESETS, indent=2), encoding="utf-8")
-    if not SCHEDULES_FILE.exists():
-        SCHEDULES_FILE.write_text(json.dumps(DEFAULT_SCHEDULES, indent=2), encoding="utf-8")
-    if not STATIONS_FILE.exists():
-        STATIONS_FILE.write_text(json.dumps(DEFAULT_STATIONS, indent=2), encoding="utf-8")
+    if not SCHEDULES_FILE.exists() or not STATIONS_FILE.exists():
+        with _configuration_lock():
+            if not SCHEDULES_FILE.exists():
+                _save_configuration_json(SCHEDULES_FILE, DEFAULT_SCHEDULES)
+            if not STATIONS_FILE.exists():
+                _save_configuration_json(STATIONS_FILE, DEFAULT_STATIONS)
     if not MEDIA_ORGANIZER_PRESETS_FILE.exists():
         MEDIA_ORGANIZER_PRESETS_FILE.write_text(
             json.dumps(DEFAULT_MEDIA_ORGANIZER_PRESETS, indent=2) + "\n",
@@ -1916,30 +1942,31 @@ def restore_backup(name):
     if any(Path(filename).name != filename or filename not in allowed_names for filename in files):
         raise RuntimeError("Backup manifest contains an unsupported file.")
 
-    # Always snapshot the current state before restoring an older one.
-    pre_restore = create_backup("pre-restore")
+    with _configuration_lock():
+        # Always snapshot the current state before restoring an older one.
+        pre_restore = create_backup("pre-restore")
 
-    restored = []
-    for filename in files:
-        src = source / filename
-        if not src.is_file():
-            raise RuntimeError(f"Backup payload missing: {filename}")
+        restored = []
+        for filename in files:
+            src = source / filename
+            if not src.is_file():
+                raise RuntimeError(f"Backup payload missing: {filename}")
 
-        destination = CONFIG_DIR / filename
-        temp = destination.with_name(destination.name + ".restore-tmp")
-        shutil.copy2(src, temp)
+            destination = CONFIG_DIR / filename
+            temp = destination.with_name(destination.name + ".restore-tmp")
+            shutil.copy2(src, temp)
 
-        if filename == STATE_DB.name:
-            with sqlite3.connect(temp) as connection:
-                result = connection.execute("PRAGMA quick_check").fetchone()
-                if not result or result[0] != "ok":
-                    temp.unlink(missing_ok=True)
-                    raise RuntimeError("Backup SQLite integrity check failed")
+            if filename == STATE_DB.name:
+                with sqlite3.connect(temp) as connection:
+                    result = connection.execute("PRAGMA quick_check").fetchone()
+                    if not result or result[0] != "ok":
+                        temp.unlink(missing_ok=True)
+                        raise RuntimeError("Backup SQLite integrity check failed")
 
-        temp.replace(destination)
-        if filename == CONFIG_FILE.name:
-            os.chmod(destination, 0o600)
-        restored.append(filename)
+            temp.replace(destination)
+            if filename == CONFIG_FILE.name:
+                os.chmod(destination, 0o600)
+            restored.append(filename)
 
     return {
         "restored_backup": name,
@@ -3096,9 +3123,7 @@ def load_schedules():
 
 def save_schedules(schedules):
     ensure_config()
-    temp = SCHEDULES_FILE.with_suffix(".json.tmp")
-    temp.write_text(json.dumps(schedules, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    temp.replace(SCHEDULES_FILE)
+    _save_configuration_json(SCHEDULES_FILE, schedules)
 
 def cmd_schedule_list(_args):
     for n, c in load_schedules().items():
@@ -3363,9 +3388,7 @@ def load_stations():
 
 def save_stations(stations):
     ensure_config()
-    temp = STATIONS_FILE.with_suffix(".json.tmp")
-    temp.write_text(json.dumps(stations, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    temp.replace(STATIONS_FILE)
+    _save_configuration_json(STATIONS_FILE, stations)
 
 def validate_station_id(value):
     allowed = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
@@ -3721,82 +3744,85 @@ def cmd_station_refresh_all(args):
 
 def create_station_profile(station_id, overrides=None, replace=False):
     station_id = validate_station_id(station_id)
-    stations = load_stations()
-    if station_id in stations and not replace:
-        raise SystemExit(
-            f'Station "{station_id}" already exists. Use replace to overwrite its profile.'
-        )
+    with edit_configuration():
+        stations = load_stations()
+        if station_id in stations and not replace:
+            raise SystemExit(
+                f'Station "{station_id}" already exists. Use replace to overwrite its profile.'
+            )
 
-    title = station_id.replace("-", " ").replace("_", " ").title()
-    cfg = {
-        "name": title,
-        "description": "",
-        "enabled": True,
-        "playlist": title,
-        "preset": "all-cartoons",
-        "year_min": None,
-        "year_max": None,
-        "kids_only": True,
-        "adult": False,
-        "per_show": 5,
-        "total": 40,
-        "avoid_recent": 120,
-        "min_show_gap": 2,
-        "seasonal": "auto",
-        "special_every": 8,
-        "interstitial_playlists": [],
-        "interstitial_pools": [],
-        "interstitial_every": 0,
-        "interstitial_count": 1,
-        "interstitial_sequence": [],
-        "interstitial_break_pattern": [],
-        "runtime_block_minutes": 0,
-        "runtime_block_count": 1,
-        "unwatched": False,
-        "sync_watch_progress": True,
-        "include_shows": [],
-        "exclude_shows": [],
-        "genres_any": [],
-    }
-    overrides = dict(overrides or {})
-    if overrides.get("adult") is True and "kids_only" not in overrides:
-        overrides["kids_only"] = False
-    cfg.update(overrides)
-    cfg = normalize_station(station_id, cfg)
-    stations[station_id] = cfg
-    save_stations(stations)
-    return cfg
+        title = station_id.replace("-", " ").replace("_", " ").title()
+        cfg = {
+            "name": title,
+            "description": "",
+            "enabled": True,
+            "playlist": title,
+            "preset": "all-cartoons",
+            "year_min": None,
+            "year_max": None,
+            "kids_only": True,
+            "adult": False,
+            "per_show": 5,
+            "total": 40,
+            "avoid_recent": 120,
+            "min_show_gap": 2,
+            "seasonal": "auto",
+            "special_every": 8,
+            "interstitial_playlists": [],
+            "interstitial_pools": [],
+            "interstitial_every": 0,
+            "interstitial_count": 1,
+            "interstitial_sequence": [],
+            "interstitial_break_pattern": [],
+            "runtime_block_minutes": 0,
+            "runtime_block_count": 1,
+            "unwatched": False,
+            "sync_watch_progress": True,
+            "include_shows": [],
+            "exclude_shows": [],
+            "genres_any": [],
+        }
+        overrides = dict(overrides or {})
+        if overrides.get("adult") is True and "kids_only" not in overrides:
+            overrides["kids_only"] = False
+        cfg.update(overrides)
+        cfg = normalize_station(station_id, cfg)
+        stations[station_id] = cfg
+        save_stations(stations)
+        return cfg
 
 def clone_station_profile(source_station_id, new_station_id, name=None, playlist=None,
                           enabled=True, replace=False):
     new_station_id = validate_station_id(new_station_id)
-    stations = load_stations()
-    if source_station_id not in stations:
-        raise SystemExit(f'Unknown source station "{source_station_id}".')
-    if new_station_id in stations and not replace:
-        raise SystemExit(f'Station "{new_station_id}" already exists.')
+    with edit_configuration():
+        stations = load_stations()
+        if source_station_id not in stations:
+            raise SystemExit(f'Unknown source station "{source_station_id}".')
+        if new_station_id in stations and not replace:
+            raise SystemExit(f'Station "{new_station_id}" already exists.')
 
-    cfg = dict(normalize_station(source_station_id, stations[source_station_id]))
-    cfg["name"] = name or new_station_id.replace("-", " ").replace("_", " ").title()
-    cfg["playlist"] = playlist or cfg["name"]
-    cfg["enabled"] = bool(enabled)
-    stations[new_station_id] = normalize_station(new_station_id, cfg)
-    save_stations(stations)
-    return stations[new_station_id]
+        cfg = dict(normalize_station(source_station_id, stations[source_station_id]))
+        cfg["name"] = name or new_station_id.replace("-", " ").replace("_", " ").title()
+        cfg["playlist"] = playlist or cfg["name"]
+        cfg["enabled"] = bool(enabled)
+        stations[new_station_id] = normalize_station(new_station_id, cfg)
+        save_stations(stations)
+        return stations[new_station_id]
 
 def delete_station_profile(station_id):
-    stations = load_stations()
-    if station_id not in stations:
-        raise SystemExit(f'Unknown station "{station_id}".')
-    backup = create_backup("before-station-delete")
-    del stations[station_id]
-    save_stations(stations)
-    return {
-        "station_id": station_id,
-        "backup": str(backup),
-        "plex_playlist_preserved": True,
-        "history_preserved": True,
-    }
+    with edit_configuration():
+        stations = load_stations()
+        if station_id not in stations:
+            raise SystemExit(f'Unknown station "{station_id}".')
+        backup = create_backup("before-station-delete")
+        del stations[station_id]
+        save_stations(stations)
+        return {
+            "station_id": station_id,
+            "backup": str(backup),
+            "plex_playlist_preserved": True,
+            "history_preserved": True,
+        }
 
 def cmd_station_create(args):
     sid = validate_station_id(args.station_id)
@@ -3841,87 +3867,88 @@ def cmd_station_create(args):
     cmd_station_show(argparse.Namespace(station_id=sid))
 
 def cmd_station_update(args):
-    stations = load_stations()
-    if args.station_id not in stations:
-        raise SystemExit(f'Unknown station "{args.station_id}".')
-    cfg = normalize_station(args.station_id, stations[args.station_id])
+    with edit_configuration():
+        stations = load_stations()
+        if args.station_id not in stations:
+            raise SystemExit(f'Unknown station "{args.station_id}".')
+        cfg = normalize_station(args.station_id, stations[args.station_id])
 
-    updates = {
-        "name": args.name,
-        "description": args.description,
-        "playlist": args.playlist,
-        "preset": args.preset,
-        "year_min": args.year_min,
-        "year_max": args.year_max,
-        "per_show": args.per_show,
-        "total": args.total,
-        "avoid_recent": args.avoid_recent,
-        "min_show_gap": args.min_show_gap,
-        "seasonal": args.seasonal,
-        "special_every": args.special_every,
-        "interstitial_every": args.interstitial_every,
-        "interstitial_count": args.interstitial_count,
-        "runtime_block_minutes": args.runtime_block_minutes,
-        "runtime_block_count": args.runtime_block_count,
-    }
-    for key, val in updates.items():
-        if val is not None:
-            cfg[key] = val
+        updates = {
+            "name": args.name,
+            "description": args.description,
+            "playlist": args.playlist,
+            "preset": args.preset,
+            "year_min": args.year_min,
+            "year_max": args.year_max,
+            "per_show": args.per_show,
+            "total": args.total,
+            "avoid_recent": args.avoid_recent,
+            "min_show_gap": args.min_show_gap,
+            "seasonal": args.seasonal,
+            "special_every": args.special_every,
+            "interstitial_every": args.interstitial_every,
+            "interstitial_count": args.interstitial_count,
+            "runtime_block_minutes": args.runtime_block_minutes,
+            "runtime_block_count": args.runtime_block_count,
+        }
+        for key, val in updates.items():
+            if val is not None:
+                cfg[key] = val
 
-    if args.adult is True:
-        cfg["adult"] = True
-        cfg["kids_only"] = False
-    if args.kids_only is True:
-        cfg["adult"] = False
-        cfg["kids_only"] = True
-    if args.unwatched is True:
-        cfg["unwatched"] = True
-    if args.allow_watched is True:
-        cfg["unwatched"] = False
-    if args.ignore_watch_progress is True:
-        cfg["sync_watch_progress"] = False
-    if args.follow_watch_progress is True:
-        cfg["sync_watch_progress"] = True
+        if args.adult is True:
+            cfg["adult"] = True
+            cfg["kids_only"] = False
+        if args.kids_only is True:
+            cfg["adult"] = False
+            cfg["kids_only"] = True
+        if args.unwatched is True:
+            cfg["unwatched"] = True
+        if args.allow_watched is True:
+            cfg["unwatched"] = False
+        if args.ignore_watch_progress is True:
+            cfg["sync_watch_progress"] = False
+        if args.follow_watch_progress is True:
+            cfg["sync_watch_progress"] = True
 
-    if args.include_show is not None:
-        cfg["include_shows"] = args.include_show
-    if args.exclude_show is not None:
-        cfg["exclude_shows"] = args.exclude_show
-    if args.genre is not None:
-        cfg["genres_any"] = args.genre
-    if args.clear_interstitials:
-        cfg["interstitial_playlists"] = []
-        cfg["interstitial_pools"] = []
-    elif args.interstitial_pool is not None:
-        cfg["interstitial_pools"] = [
-            parse_interstitial_pool_spec(spec) for spec in args.interstitial_pool
-        ]
-        cfg["interstitial_playlists"] = [
-            pool["playlist"] for pool in cfg["interstitial_pools"]
-        ]
-    elif args.interstitial_playlist is not None:
-        cfg["interstitial_playlists"] = args.interstitial_playlist
-        cfg["interstitial_pools"] = [
-            {"playlist": name, "type": "general", "weight": 1}
-            for name in args.interstitial_playlist
-        ]
+        if args.include_show is not None:
+            cfg["include_shows"] = args.include_show
+        if args.exclude_show is not None:
+            cfg["exclude_shows"] = args.exclude_show
+        if args.genre is not None:
+            cfg["genres_any"] = args.genre
+        if args.clear_interstitials:
+            cfg["interstitial_playlists"] = []
+            cfg["interstitial_pools"] = []
+        elif args.interstitial_pool is not None:
+            cfg["interstitial_pools"] = [
+                parse_interstitial_pool_spec(spec) for spec in args.interstitial_pool
+            ]
+            cfg["interstitial_playlists"] = [
+                pool["playlist"] for pool in cfg["interstitial_pools"]
+            ]
+        elif args.interstitial_playlist is not None:
+            cfg["interstitial_playlists"] = args.interstitial_playlist
+            cfg["interstitial_pools"] = [
+                {"playlist": name, "type": "general", "weight": 1}
+                for name in args.interstitial_playlist
+            ]
 
-    if args.clear_interstitial_sequence:
-        cfg["interstitial_sequence"] = []
-    elif args.interstitial_step is not None:
-        cfg["interstitial_sequence"] = args.interstitial_step
+        if args.clear_interstitial_sequence:
+            cfg["interstitial_sequence"] = []
+        elif args.interstitial_step is not None:
+            cfg["interstitial_sequence"] = args.interstitial_step
 
-    if args.clear_interstitial_break_pattern:
-        cfg["interstitial_break_pattern"] = []
-    elif args.interstitial_break is not None:
-        cfg["interstitial_break_pattern"] = [
-            parse_interstitial_break_spec(spec)
-            for spec in args.interstitial_break
-        ]
+        if args.clear_interstitial_break_pattern:
+            cfg["interstitial_break_pattern"] = []
+        elif args.interstitial_break is not None:
+            cfg["interstitial_break_pattern"] = [
+                parse_interstitial_break_spec(spec)
+                for spec in args.interstitial_break
+            ]
 
-    cfg = normalize_station(args.station_id, cfg)
-    stations[args.station_id] = cfg
-    save_stations(stations)
+        cfg = normalize_station(args.station_id, cfg)
+        stations[args.station_id] = cfg
+        save_stations(stations)
     print(f'Updated station "{args.station_id}".')
     cmd_station_show(argparse.Namespace(station_id=args.station_id))
 
@@ -3938,19 +3965,21 @@ def cmd_station_clone(args):
     print(f'Cloned "{args.source_station_id}" -> "{new_id}".')
 
 def cmd_station_enable(args):
-    stations = load_stations()
-    if args.station_id not in stations:
-        raise SystemExit(f'Unknown station "{args.station_id}".')
-    stations[args.station_id]["enabled"] = True
-    save_stations(stations)
+    with edit_configuration():
+        stations = load_stations()
+        if args.station_id not in stations:
+            raise SystemExit(f'Unknown station "{args.station_id}".')
+        stations[args.station_id]["enabled"] = True
+        save_stations(stations)
     print(f'Enabled station "{args.station_id}".')
 
 def cmd_station_disable(args):
-    stations = load_stations()
-    if args.station_id not in stations:
-        raise SystemExit(f'Unknown station "{args.station_id}".')
-    stations[args.station_id]["enabled"] = False
-    save_stations(stations)
+    with edit_configuration():
+        stations = load_stations()
+        if args.station_id not in stations:
+            raise SystemExit(f'Unknown station "{args.station_id}".')
+        stations[args.station_id]["enabled"] = False
+        save_stations(stations)
     print(f'Disabled station "{args.station_id}".')
 
 def cmd_station_delete(args):
@@ -4297,7 +4326,7 @@ def repair_trailing_json_junk(path, expected_type=dict):
 
     backup = path.with_name(path.name + ".pre-repair")
     shutil.copy2(path, backup)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _save_configuration_json(path, data)
     return (True, f"removed legacy trailing data; backup: {backup}")
 
 def sqlite_integrity_check(path):
@@ -4482,7 +4511,8 @@ def cmd_doctor(args):
         except Exception as exc:
             report("FAIL", "Safe repair", str(exc))
 
-        repaired, detail = repair_trailing_json_junk(STATIONS_FILE)
+        with _configuration_lock():
+            repaired, detail = repair_trailing_json_junk(STATIONS_FILE)
         if repaired:
             report("PASS", "Stations JSON repair", detail)
         elif detail not in {"already valid", "file does not exist"}:

@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
 import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -365,6 +368,55 @@ def test_station_update_config_persists_normalized_profile(tmp_path, monkeypatch
     saved = core.load_stations()["retro-kids"]
     assert saved["enabled"] is False
     assert saved["total"] == 72
+
+
+def test_cli_station_edit_waits_for_api_configuration_transaction(tmp_path, monkeypatch):
+    stations_file = tmp_path / "stations.json"
+    stations_file.write_text(json.dumps({
+        "first": {"preset": "all-cartoons", "enabled": True},
+        "second": {"preset": "all-cartoons", "enabled": True},
+    }), encoding="utf-8")
+    (tmp_path / "schedules.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(core, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(core, "STATIONS_FILE", stations_file)
+    monkeypatch.setattr(core, "ensure_config", lambda: None)
+    env = {**os.environ, "PLEX_CURATOR_CONFIG_DIR": str(tmp_path)}
+    script = (
+        "import argparse, plex_curator as core; "
+        "print('ready', flush=True); "
+        "core.cmd_station_disable(argparse.Namespace(station_id='second'))"
+    )
+    process = None
+    save_stations = core.save_stations
+
+    def save_while_cli_is_editing(stations):
+        nonlocal process
+        process = subprocess.Popen(
+            [sys.executable, "-c", script],
+            cwd=core.APP_DIR,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert process.stdout.readline().strip() == "ready"
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.wait(timeout=0.25)
+        save_stations(stations)
+
+    monkeypatch.setattr(core, "save_stations", save_while_cli_is_editing)
+    try:
+        api.update_station_config("first", {"name": "API edit"})
+        _, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, stderr
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.communicate()
+
+    stations = core.load_stations()
+    assert stations["first"]["name"] == "API edit"
+    assert stations["second"]["enabled"] is False
 
 
 def test_station_profile_create_clone_delete(tmp_path, monkeypatch):
