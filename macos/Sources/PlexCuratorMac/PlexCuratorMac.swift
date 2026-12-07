@@ -7899,6 +7899,22 @@ struct PlaylistDetailView: View {
     @State private var mutatingPlaylistItemId: Int?
     @State private var showAddMedia = false
 
+    private var editingUnavailable: Bool {
+        isLoading || isDeduplicating || mutatingPlaylistItemId != nil
+    }
+
+    private struct PlaylistEntry: Identifiable {
+        let item: MediaItem
+        let originalIndex: Int
+
+        var id: String {
+            if let playlistItemID = item.playlistItemId {
+                return "entry-\(playlistItemID)"
+            }
+            return "position-\(originalIndex)-\(item.ratingKey)"
+        }
+    }
+
     private var items: [MediaItem] {
         detail?.items ?? []
     }
@@ -7953,10 +7969,12 @@ struct PlaylistDetailView: View {
         .joined(separator: " • ")
     }
 
-    private var filteredItems: [MediaItem] {
+    private var filteredItems: [PlaylistEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        return items.filter { item in
+        let entries = items.enumerated().map { PlaylistEntry(item: $0.element, originalIndex: $0.offset) }
+        return entries.filter { entry in
+            let item = entry.item
             let matchesFilter: Bool
             switch itemFilter {
             case 1:
@@ -8036,13 +8054,15 @@ struct PlaylistDetailView: View {
                         }
 
                         LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
-                            ForEach(Array(filteredItems.enumerated()), id: \.offset) { _, item in
+                            ForEach(filteredItems) { entry in
+                                let item = entry.item
                                 PlaylistMediaCard(
                                     item: item,
                                     editable: !playlist.smart && item.playlistItemId != nil,
                                     canMoveUp: (item.position ?? 1) > 1,
                                     canMoveDown: (item.position ?? detail.itemCount) < detail.itemCount,
-                                    isMutating: mutatingPlaylistItemId == item.playlistItemId,
+                                    isMutating: mutatingPlaylistItemId != nil && mutatingPlaylistItemId == item.playlistItemId,
+                                    editingDisabled: editingUnavailable,
                                     onMoveUp: { move(item, direction: "up") },
                                     onMoveDown: { move(item, direction: "down") },
                                     onRemove: { itemPendingRemoval = item }
@@ -8083,7 +8103,7 @@ struct PlaylistDetailView: View {
             } label: {
                 Label("Add Media", systemImage: "plus")
             }
-            .disabled(playlist.smart || detail == nil)
+            .disabled(playlist.smart || detail == nil || editingUnavailable)
 
             Menu {
                 Button("Reload") { Task { await load() } }
@@ -8103,6 +8123,7 @@ struct PlaylistDetailView: View {
             } label: {
                 Label("Playlist Actions", systemImage: "ellipsis.circle")
             }
+            .disabled(editingUnavailable)
         }
         .sheet(isPresented: $showAddMedia) {
             PlaylistMediaPicker(playlistName: playlist.title) {
@@ -8198,12 +8219,12 @@ struct PlaylistDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Remove \(duplicateExtraCount) Duplicate\(duplicateExtraCount == 1 ? "" : "s")") {
+                guard !editingUnavailable else { return }
                 isDeduplicating = true
                 Task {
-                    if await model.deduplicatePlaylist(playlist) != nil {
-                        await load()
-                    }
-                    isDeduplicating = false
+                    defer { isDeduplicating = false }
+                    let succeeded = await model.deduplicatePlaylist(playlist) != nil
+                    await reloadAfterMutation(succeeded: succeeded)
                 }
             }
             Button("Cancel", role: .cancel) { }
@@ -8228,13 +8249,12 @@ struct PlaylistDetailView: View {
     }
 
     private func mutate(_ item: MediaItem, operation: @escaping () async -> Bool) {
-        guard mutatingPlaylistItemId == nil else { return }
-        mutatingPlaylistItemId = item.playlistItemId
+        guard !editingUnavailable, let itemID = item.playlistItemId else { return }
+        mutatingPlaylistItemId = itemID
         Task {
-            if await operation() {
-                await load()
-            }
-            mutatingPlaylistItemId = nil
+            defer { mutatingPlaylistItemId = nil }
+            let succeeded = await operation()
+            await reloadAfterMutation(succeeded: succeeded)
         }
     }
 
@@ -8258,14 +8278,24 @@ struct PlaylistDetailView: View {
         return "\(hours)h \(remainder)m"
     }
 
-    private func load() async {
+    private func reloadAfterMutation(succeeded: Bool) async {
+        await load(preservingMutationError: !succeeded)
+        await model.loadPlaylists()
+    }
+
+    private func load(preservingMutationError: Bool = false) async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         do {
             detail = try await model.api.playlistDetail(name: playlist.title)
-            model.error = nil
+            if !preservingMutationError {
+                model.error = nil
+            }
         } catch {
-            model.error = error.localizedDescription
+            if !preservingMutationError {
+                model.error = error.localizedDescription
+            }
         }
     }
 }
@@ -8277,6 +8307,7 @@ struct PlaylistMediaCard: View {
     var canMoveUp = false
     var canMoveDown = false
     var isMutating = false
+    var editingDisabled = false
     var onMoveUp: (() -> Void)? = nil
     var onMoveDown: (() -> Void)? = nil
     var onRemove: (() -> Void)? = nil
@@ -8365,7 +8396,7 @@ struct PlaylistMediaCard: View {
                     } label: {
                         Image(systemName: "arrow.up")
                     }
-                    .disabled(!canMoveUp || isMutating)
+                    .disabled(!canMoveUp)
                     .help("Move up")
 
                     Button {
@@ -8373,7 +8404,7 @@ struct PlaylistMediaCard: View {
                     } label: {
                         Image(systemName: "arrow.down")
                     }
-                    .disabled(!canMoveDown || isMutating)
+                    .disabled(!canMoveDown)
                     .help("Move down")
 
                     Spacer()
@@ -8391,6 +8422,7 @@ struct PlaylistMediaCard: View {
                     }
                 }
                 .buttonStyle(.bordered)
+                .disabled(editingDisabled || isMutating)
             }
         }
         .padding(10)
