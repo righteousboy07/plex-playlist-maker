@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 import plex_curator as core
 import plex_curator_api as api
 
@@ -177,6 +179,35 @@ def test_playlist_bulk_remove_targets_exact_ids(monkeypatch):
         "/playlists/99/items/11",
         "/playlists/99/items/13",
     ]
+
+
+@pytest.mark.parametrize("deduplicate", [False, True])
+def test_playlist_reports_partial_removal(monkeypatch, deduplicate):
+    playlist = FakePlaylist(items=[media(1, entry_id, "A") for entry_id in range(10, 14)])
+    monkeypatch.setattr(core, "connect", FakePlex)
+    monkeypatch.setattr(core, "find_playlist", lambda _plex, _name: playlist)
+    attempted = []
+
+    def delete(key, method):
+        attempted.append(key)
+        if key.endswith("/12"):
+            raise OSError("Plex stopped responding")
+
+    monkeypatch.setattr(playlist._server, "query", delete)
+    with pytest.raises(api.HTTPException) as failure:
+        if deduplicate:
+            api.playlist_deduplicate(name=playlist.title, _authorized=True)
+        else:
+            api.playlist_remove_items(
+                name=playlist.title,
+                request=api.PlaylistItemsMutationRequest(playlist_item_ids=[11, 12, 13]),
+                _authorized=True,
+            )
+
+    assert failure.value.status_code == 502
+    assert "1 of 3" in failure.value.detail
+    assert "entry 12" in failure.value.detail
+    assert attempted == ["/playlists/99/items/11", "/playlists/99/items/12"]
 
 
 def test_playlist_copy_selection_preserves_source_order(monkeypatch):

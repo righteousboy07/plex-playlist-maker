@@ -357,38 +357,39 @@ def station_summary(station_id: str, raw: dict):
     }
 
 def update_station_config(station_id: str, changes: dict):
-    stations = core.load_stations()
-    if station_id not in stations:
-        raise HTTPException(status_code=404, detail=f'Unknown station "{station_id}".')
+    with core.edit_configuration():
+        stations = core.load_stations()
+        if station_id not in stations:
+            raise HTTPException(status_code=404, detail=f'Unknown station "{station_id}".')
 
-    current = core.normalize_station(station_id, stations[station_id])
-    merged = {**current, **changes}
-    if "interstitial_playlists" in changes and "interstitial_pools" not in changes:
-        merged["interstitial_pools"] = [
-            {"playlist": name, "type": "general", "weight": 1}
-            for name in (changes.get("interstitial_playlists") or [])
-        ]
-    if "interstitial_pools" in changes:
-        merged["interstitial_pools"] = [
-            pool.model_dump() if hasattr(pool, "model_dump") else pool
-            for pool in (changes.get("interstitial_pools") or [])
-        ]
+        current = core.normalize_station(station_id, stations[station_id])
+        merged = {**current, **changes}
+        if "interstitial_playlists" in changes and "interstitial_pools" not in changes:
+            merged["interstitial_pools"] = [
+                {"playlist": name, "type": "general", "weight": 1}
+                for name in (changes.get("interstitial_playlists") or [])
+            ]
+        if "interstitial_pools" in changes:
+            merged["interstitial_pools"] = [
+                pool.model_dump() if hasattr(pool, "model_dump") else pool
+                for pool in (changes.get("interstitial_pools") or [])
+            ]
 
-    if merged.get("preset") not in core.CHANNEL_PRESETS:
-        raise HTTPException(status_code=422, detail=f'Unknown station preset "{merged.get("preset")}".')
-    if merged.get("seasonal") not in {"auto", "none", "halloween", "christmas"}:
-        raise HTTPException(status_code=422, detail="Invalid seasonal setting.")
+        if merged.get("preset") not in core.CHANNEL_PRESETS:
+            raise HTTPException(status_code=422, detail=f'Unknown station preset "{merged.get("preset")}".')
+        if merged.get("seasonal") not in {"auto", "none", "halloween", "christmas"}:
+            raise HTTPException(status_code=422, detail="Invalid seasonal setting.")
 
-    try:
-        normalized = core.normalize_station(station_id, merged)
-    except SystemExit as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        try:
+            normalized = core.normalize_station(station_id, merged)
+        except SystemExit as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
-    # Persist normalized data so partial updates cannot leave incompatible types
-    # or omit fields expected by the CLI and future API clients.
-    stations[station_id] = normalized
-    core.save_stations(stations)
-    return station_summary(station_id, normalized)
+        # Persist normalized data so partial updates cannot leave incompatible types
+        # or omit fields expected by the CLI and future API clients.
+        stations[station_id] = normalized
+        core.save_stations(stations)
+        return station_summary(station_id, normalized)
 
 def movie_request_options(request: MovieFilterRequest):
     if request.watched and request.unwatched:
@@ -1679,36 +1680,37 @@ def schedule_update(
     request: ScheduleUpdateRequest,
     _authorized: bool = Depends(require_api_key),
 ):
-    schedules = core.load_schedules()
-    if schedule_id not in schedules:
-        raise HTTPException(status_code=404, detail=f'Unknown schedule "{schedule_id}".')
+    with core.edit_configuration():
+        schedules = core.load_schedules()
+        if schedule_id not in schedules:
+            raise HTTPException(status_code=404, detail=f'Unknown schedule "{schedule_id}".')
 
-    blocks = []
-    for block in request.blocks:
-        block_type = block.type.strip().casefold()
-        if block_type not in {"cartoons", "movie"}:
-            raise HTTPException(status_code=422, detail="Schedule block type must be cartoons or movie.")
-        seasonal = block.seasonal.strip().casefold() if block.seasonal else None
-        if seasonal and seasonal not in {"auto", "none", "halloween", "christmas"}:
-            raise HTTPException(status_code=422, detail="Invalid seasonal setting.")
-        payload = {
-            "name": block.name.strip(),
-            "type": block_type,
-            "minutes": block.minutes,
+        blocks = []
+        for block in request.blocks:
+            block_type = block.type.strip().casefold()
+            if block_type not in {"cartoons", "movie"}:
+                raise HTTPException(status_code=422, detail="Schedule block type must be cartoons or movie.")
+            seasonal = block.seasonal.strip().casefold() if block.seasonal else None
+            if seasonal and seasonal not in {"auto", "none", "halloween", "christmas"}:
+                raise HTTPException(status_code=422, detail="Invalid seasonal setting.")
+            payload = {
+                "name": block.name.strip(),
+                "type": block_type,
+                "minutes": block.minutes,
+            }
+            if block.preset:
+                payload["preset"] = block.preset.strip()
+            if seasonal:
+                payload["seasonal"] = seasonal
+            blocks.append(payload)
+
+        schedules[schedule_id] = {
+            "description": request.description.strip(),
+            "playlist": request.playlist.strip(),
+            "blocks": blocks,
         }
-        if block.preset:
-            payload["preset"] = block.preset.strip()
-        if seasonal:
-            payload["seasonal"] = seasonal
-        blocks.append(payload)
-
-    schedules[schedule_id] = {
-        "description": request.description.strip(),
-        "playlist": request.playlist.strip(),
-        "blocks": blocks,
-    }
-    core.save_schedules(schedules)
-    return {"ok": True, "schedule": schedule_summary(schedule_id, schedules[schedule_id])}
+        core.save_schedules(schedules)
+        return {"ok": True, "schedule": schedule_summary(schedule_id, schedules[schedule_id])}
 
 @app.post("/api/v1/schedules/{schedule_id}/preview")
 def schedule_preview(schedule_id: str, request: ScheduleOptionsRequest):
@@ -1875,10 +1877,11 @@ def _default_kids_scary_wishlist():
 
 def load_wishlists():
     core.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    if not WISHLISTS_FILE.exists():
-        data = {"version": 1, "wishlists": [_default_kids_scary_wishlist()]}
-        save_wishlists(data)
-        return data
+    with _wishlists_lock:
+        if not WISHLISTS_FILE.exists():
+            data = {"version": 1, "wishlists": [_default_kids_scary_wishlist()]}
+            save_wishlists(data)
+            return data
 
     try:
         data = json.loads(WISHLISTS_FILE.read_text(encoding="utf-8"))
@@ -2424,6 +2427,21 @@ def playlist_remove_item(
     }
 
 
+def delete_playlist_entries(playlist, item_ids):
+    for removed_count, item_id in enumerate(item_ids):
+        try:
+            key = f"{playlist.key}/items/{item_id}"
+            playlist._server.query(key, method=playlist._server._session.delete)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Plex confirmed removal of {removed_count} of {len(item_ids)} entries "
+                    f"before deletion of entry {item_id} failed. Reload the playlist before retrying."
+                ),
+            ) from exc
+
+
 @app.delete("/api/v1/playlist/items")
 def playlist_remove_items(
     name: str = Query(min_length=1),
@@ -2451,12 +2469,7 @@ def playlist_remove_items(
             detail=f"Playlist item IDs not found: {', '.join(map(str, missing[:10]))}",
         )
 
-    try:
-        for playlist_item_id in requested:
-            key = f"{playlist.key}/items/{playlist_item_id}"
-            playlist._server.query(key, method=playlist._server._session.delete)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    delete_playlist_entries(playlist, requested)
 
     return {
         "ok": True,
@@ -2537,12 +2550,7 @@ def playlist_deduplicate(
         else:
             seen.add(rating_key)
 
-    try:
-        for playlist_item_id in duplicate_item_ids:
-            key = f"{playlist.key}/items/{playlist_item_id}"
-            playlist._server.query(key, method=playlist._server._session.delete)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    delete_playlist_entries(playlist, duplicate_item_ids)
 
     return {
         "ok": True,

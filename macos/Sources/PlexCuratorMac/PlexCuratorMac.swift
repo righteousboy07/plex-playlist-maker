@@ -2234,6 +2234,7 @@ final class AppModel: ObservableObject {
     @Published var error: String?
     @Published var message: String?
     @Published var loading = false
+    @Published private(set) var dashboardLoadErrors: [String] = []
 
     let api = APIClient()
 
@@ -2242,25 +2243,36 @@ final class AppModel: ObservableObject {
     func refreshDashboard() async {
         loading = true
         defer { loading = false }
-        do {
-            async let s = api.status()
-            async let st = api.stations()
-            async let d = api.doctor()
-            status = try await s
-            stations = try await st
-            doctor = try await d
 
-            if let recentBuilds = try? await api.buildHistory(limit: 8) {
-                buildHistory = recentBuilds
-            }
-            if BuildFlavor.current.supportsLaunchAgentManagement,
-               let jobs = try? await api.automationJobs() {
-                automationJobs = jobs
-            }
-            error = nil
+        async let currentStatus = api.status()
+        async let currentStations = api.stations()
+        async let currentDoctor = api.doctor()
+
+        var failures: [String] = []
+        do {
+            status = try await currentStatus
         } catch {
             status = nil
-            self.error = error.localizedDescription
+            failures.append("API status: " + error.localizedDescription)
+        }
+        do {
+            stations = try await currentStations
+        } catch {
+            failures.append("Stations: " + error.localizedDescription)
+        }
+        do {
+            doctor = try await currentDoctor
+        } catch {
+            failures.append("Diagnostics: " + error.localizedDescription)
+        }
+        dashboardLoadErrors = failures
+
+        if let recentBuilds = try? await api.buildHistory(limit: 8) {
+            buildHistory = recentBuilds
+        }
+        if BuildFlavor.current.supportsLaunchAgentManagement,
+           let jobs = try? await api.automationJobs() {
+            automationJobs = jobs
         }
     }
 
@@ -2916,7 +2928,9 @@ enum PlexAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-enum PlexTheme {
+struct PlexTheme {
+    let appearance: PlexAppearance
+
     // Dynamic AppKit colors follow the window's native appearance, including sheets.
     private static func adaptive(light: UInt32, dark: UInt32) -> Color {
         Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
@@ -2930,16 +2944,40 @@ enum PlexTheme {
         }))
     }
 
-    static let accent = adaptive(light: 0x925A0B, dark: 0xF5B942)
-    static let sidebar = adaptive(light: 0xE7E3DB, dark: 0x101827)
-    static let sidebarSecondary = adaptive(light: 0xDEDAD2, dark: 0x182436)
-    static let pageBackground = adaptive(light: 0xF3F0E9, dark: 0x151F30)
-    static let surface = adaptive(light: 0xFFFCF7, dark: 0x1E2A3D)
-    static let surfaceMuted = adaptive(light: 0xEAE6DE, dark: 0x263449)
-    static let contentPrimary = Color.primary
-    static let contentSecondary = Color.secondary
-    static let cardBorder = adaptive(light: 0xC3C0B9, dark: 0x52647D)
-    static let softFill = adaptive(light: 0xEAE6DE, dark: 0x263449)
+    var accent: Color {
+        appearance == .system ? .accentColor : Self.adaptive(light: 0x925A0B, dark: 0xF5B942)
+    }
+
+    var sidebar: Color {
+        appearance == .system ? .clear : Self.adaptive(light: 0xE7E3DB, dark: 0x101827)
+    }
+
+    var pageBackground: Color {
+        appearance == .system ? Color(nsColor: .windowBackgroundColor) : Self.adaptive(light: 0xF3F0E9, dark: 0x151F30)
+    }
+
+    var surface: Color {
+        appearance == .system ? Color(nsColor: .controlBackgroundColor) : Self.adaptive(light: 0xFFFCF7, dark: 0x1E2A3D)
+    }
+
+    var cardBorder: Color {
+        appearance == .system ? Color(nsColor: .separatorColor) : Self.adaptive(light: 0xC3C0B9, dark: 0x52647D)
+    }
+
+    var softFill: Color {
+        appearance == .system ? Color.secondary.opacity(0.08) : Self.adaptive(light: 0xEAE6DE, dark: 0x263449)
+    }
+}
+
+private struct PlexThemeKey: EnvironmentKey {
+    static let defaultValue = PlexTheme(appearance: .system)
+}
+
+extension EnvironmentValues {
+    var plexTheme: PlexTheme {
+        get { self[PlexThemeKey.self] }
+        set { self[PlexThemeKey.self] = newValue }
+    }
 }
 
 // MARK: - App
@@ -2950,12 +2988,13 @@ struct PlexCuratorMacApp: App {
     private var applicationDelegate
 
     @StateObject private var model = AppModel()
-    @AppStorage(PlexAppearance.preferenceKey) private var appearance = PlexAppearance.midnightAmber
+    @AppStorage(PlexAppearance.preferenceKey) private var appearance = PlexAppearance.system
 
     var body: some Scene {
         WindowGroup("Plex Curator") {
             RootView()
                 .environmentObject(model)
+                .environment(\.plexTheme, PlexTheme(appearance: appearance))
                 .preferredColorScheme(appearance.colorScheme)
                 .frame(minWidth: 980, minHeight: 650)
                 .task {
@@ -2981,6 +3020,7 @@ struct PlexCuratorMacApp: App {
 // MARK: - Views
 
 struct RootView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @AppStorage("plexCurator.onboarding.complete") private var onboardingComplete = false
     @State private var showOnboarding = false
@@ -3051,7 +3091,7 @@ struct RootView: View {
             }
             .listStyle(SidebarListStyle())
             .frame(minWidth: 230, idealWidth: 240, maxWidth: 270)
-            .background(PlexTheme.sidebar)
+            .background(theme.sidebar)
 
             DashboardView()
         }
@@ -3072,8 +3112,8 @@ struct RootView: View {
         .task {
             await checkOnboarding()
         }
-        .tint(PlexTheme.accent)
-        .background(PlexTheme.pageBackground)
+        .tint(theme.accent)
+        .background(theme.pageBackground)
     }
 
     private func checkOnboarding() async {
@@ -3395,19 +3435,20 @@ struct OnboardingView: View {
 }
 
 struct PlexCardGroupBoxStyle: GroupBoxStyle {
+    @Environment(\.plexTheme) private var theme
     func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             configuration.label
                 .font(.headline)
-                .foregroundColor(PlexTheme.contentPrimary)
+                .foregroundColor(.primary)
             configuration.content
-                .foregroundColor(PlexTheme.contentPrimary)
+                .foregroundColor(.primary)
         }
         .padding(16)
-        .background(PlexTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(PlexTheme.cardBorder, lineWidth: 1)
+                .stroke(theme.cardBorder, lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
     }
@@ -3452,6 +3493,7 @@ struct DashboardAttentionItem: Identifiable {
 }
 
 struct DashboardView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @State private var confirmRefreshAll = false
     @State private var lastBulkResult: RefreshAllResponse?
@@ -3574,6 +3616,15 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 20) {
                 header
 
+                if !model.dashboardLoadErrors.isEmpty {
+                    Label(
+                        model.dashboardLoadErrors.joined(separator: "\n"),
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                }
+
                 if let status = model.status {
                     metrics(status)
 
@@ -3638,7 +3689,7 @@ struct DashboardView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Dashboard")
-        .tint(PlexTheme.accent)
+        .tint(theme.accent)
         .sheet(isPresented: $showCreateStation) {
             StationCreateView()
                 .environmentObject(model)
@@ -3944,6 +3995,7 @@ struct DashboardView: View {
 }
 
 struct StationsView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @State private var searchText = ""
     @State private var statusFilter = 0
@@ -4001,9 +4053,9 @@ struct StationsView: View {
                         HStack(spacing: 12) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(PlexTheme.accent.opacity(station.enabled ? 0.14 : 0.06))
+                                    .fill(theme.accent.opacity(station.enabled ? 0.14 : 0.06))
                                 Image(systemName: station.enabled ? "play.tv.fill" : "pause.tv")
-                                    .foregroundColor(station.enabled ? PlexTheme.accent : .secondary)
+                                    .foregroundColor(station.enabled ? theme.accent : .secondary)
                             }
                             .frame(width: 36, height: 36)
 
@@ -4064,7 +4116,7 @@ struct StationsView: View {
             .listStyle(InsetListStyle())
         }
         .navigationTitle("Stations")
-        .tint(PlexTheme.accent)
+        .tint(theme.accent)
         .searchable(text: $searchText, prompt: "Search stations or shows")
         .toolbar {
             Picker("Status", selection: $statusFilter) {
@@ -5253,6 +5305,7 @@ enum MediaOrganizerFilter: String, CaseIterable, Identifiable {
 }
 
 struct MediaOrganizerView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
 
     @State private var sourcePath = ""
@@ -5876,7 +5929,7 @@ struct MediaOrganizerView: View {
             .frame(maxWidth: 1100, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .background(PlexTheme.pageBackground)
+        .background(theme.pageBackground)
         .groupBoxStyle(PlexCardGroupBoxStyle())
         .navigationTitle("Media Organizer")
         .task {
@@ -6083,12 +6136,13 @@ struct MediaOrganizerView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(PlexTheme.softFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(theme.softFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
 
 struct DuplicateScanView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @State private var folder = ""
     @State private var recursive = true
@@ -6118,7 +6172,7 @@ struct DuplicateScanView: View {
                         HStack {
                             Button("Scan for Duplicates") { Task { await start() } }
                                 .buttonStyle(.borderedProminent)
-                                .tint(PlexTheme.accent)
+                                .tint(theme.accent)
                                 .disabled(busy || job?.active == true || folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if let job, job.active {
                                 Button("Cancel Scan") { Task { await cancel() } }
@@ -6154,7 +6208,7 @@ struct DuplicateScanView: View {
             .frame(maxWidth: 1100, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .background(PlexTheme.pageBackground)
+        .background(theme.pageBackground)
         .groupBoxStyle(PlexCardGroupBoxStyle())
         .navigationTitle("Duplicates & Quality")
     }
@@ -6215,9 +6269,9 @@ struct DuplicateScanView: View {
                             .font(.caption).foregroundColor(.secondary)
                     }
                 }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PlexTheme.softFill, in: RoundedRectangle(cornerRadius: 8))
+                    .background(theme.softFill, in: RoundedRectangle(cornerRadius: 8))
             }
-        }.padding(12).background(PlexTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+        }.padding(12).background(theme.surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func size(_ bytes: Int64) -> String {
@@ -6285,6 +6339,7 @@ struct DuplicateScanView: View {
 }
 
 struct ArchiveImportView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
 
     @State private var sourcePath = ""
@@ -6354,7 +6409,7 @@ struct ArchiveImportView: View {
                         Label("Scan RAR Archives", systemImage: "magnifyingglass")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(PlexTheme.accent)
+                    .tint(theme.accent)
                     .disabled(
                         loading
                         || sourcePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -6478,7 +6533,7 @@ struct ArchiveImportView: View {
             }
         }
         .padding(10)
-        .background(PlexTheme.softFill, in: RoundedRectangle(cornerRadius: 8))
+        .background(theme.softFill, in: RoundedRectangle(cornerRadius: 8))
     }
 
     var body: some View {
@@ -6492,7 +6547,7 @@ struct ArchiveImportView: View {
             .frame(maxWidth: 1050, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .background(PlexTheme.pageBackground)
+        .background(theme.pageBackground)
         .navigationTitle("RAR Archive Import")
         .groupBoxStyle(PlexCardGroupBoxStyle())
         .task {
@@ -6518,7 +6573,7 @@ struct ArchiveImportView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(PlexTheme.softFill, in: RoundedRectangle(cornerRadius: 10))
+        .background(theme.softFill, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func loadStatus() async {
@@ -6849,6 +6904,7 @@ struct MediaOrganizerRow: View {
 }
 
 struct SchedulesView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @State private var searchText = ""
     @State private var scheduleToEdit: ScheduleSummary?
@@ -6897,9 +6953,9 @@ struct SchedulesView: View {
                     HStack(spacing: 14) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(PlexTheme.accent.opacity(0.12))
+                                .fill(theme.accent.opacity(0.12))
                             Image(systemName: "calendar")
-                                .foregroundColor(PlexTheme.accent)
+                                .foregroundColor(theme.accent)
                         }
                         .frame(width: 36, height: 36)
 
@@ -6946,7 +7002,7 @@ struct SchedulesView: View {
             .listStyle(InsetListStyle())
         }
         .navigationTitle("Schedules")
-        .tint(PlexTheme.accent)
+        .tint(theme.accent)
         .searchable(text: $searchText, prompt: "Search schedules or blocks")
         .toolbar {
             Button("Reload") {
@@ -6985,6 +7041,7 @@ struct SchedulesView: View {
 }
 
 struct ScheduleDetailView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @State private var schedule: ScheduleSummary
 
@@ -7038,7 +7095,7 @@ struct ScheduleDetailView: View {
                     HStack {
                         Button("Edit Schedule") { showEditor = true }
                             .buttonStyle(.borderedProminent)
-                            .tint(PlexTheme.accent)
+                            .tint(theme.accent)
                         Spacer()
                     }
 
@@ -7263,6 +7320,7 @@ struct ScheduleDetailView: View {
 }
 
 struct ScheduleEditorView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     let original: ScheduleSummary
@@ -7298,7 +7356,7 @@ struct ScheduleEditorView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button(saving ? "Saving…" : "Save") { save() }
-                    .buttonStyle(.borderedProminent).tint(PlexTheme.accent)
+                    .buttonStyle(.borderedProminent).tint(theme.accent)
                     .disabled(saving || playlist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || blocks.isEmpty)
             }
             Form {
@@ -7397,6 +7455,7 @@ struct ScheduleTimelineRow: View {
 }
 
 struct PlaylistsView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @State private var showCreatePlaylist = false
     @State private var searchText = ""
@@ -7496,39 +7555,6 @@ struct PlaylistsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Playlists").font(.title2.bold())
-                Spacer()
-                Button { Task { await model.loadPlaylists() } } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .disabled(model.playlistLoading)
-                Button { showCreatePlaylist = true } label: {
-                    Label("New Playlist", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .padding()
-            HStack {
-                TextField("Search playlists", text: $searchText)
-                    .foregroundColor(.primary)
-                    .textFieldStyle(.roundedBorder)
-                Picker("Filter", selection: $filterMode) {
-                    Text("All").tag(0)
-                    Text("Managed").tag(1)
-                    Text("Interstitial").tag(2)
-                    Text("Smart").tag(3)
-                    Text("Empty").tag(4)
-                }
-                .frame(width: 150)
-                Picker("Sort", selection: $sortMode) {
-                    Text("Name").tag(0)
-                    Text("Most Items").tag(1)
-                    Text("Recently Updated").tag(2)
-                }
-                .frame(width: 170)
-            }
-            .padding(.horizontal)
             if let error = model.playlistLoadError {
                 HStack {
                     Image(systemName: "exclamationmark.triangle")
@@ -7568,8 +7594,7 @@ struct PlaylistsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-            List(filteredPlaylists) { playlist in
-                HStack(spacing: 10) {
+                List(filteredPlaylists) { playlist in
                     NavigationLink(destination: PlaylistDetailView(playlist: playlist)) {
                         HStack(spacing: 12) {
                             Image(systemName: playlist.smart ? "sparkles.rectangle.stack" : "rectangle.stack")
@@ -7615,16 +7640,8 @@ struct PlaylistsView: View {
                         }
                         .padding(.vertical, 5)
                     }
-                    .buttonStyle(.plain)
-
-                    NavigationLink(destination: PlaylistDetailView(playlist: playlist)) {
-                        Label(playlist.smart ? "View" : "Edit", systemImage: playlist.smart ? "eye" : "pencil")
-                    }
-                    .buttonStyle(.bordered)
-                    .help(playlist.smart ? "View this smart playlist" : "Edit this playlist")
                 }
-            }
-            .listStyle(InsetListStyle())
+                .listStyle(InsetListStyle())
             }
         }
         .sheet(isPresented: $showCreatePlaylist) {
@@ -7632,7 +7649,7 @@ struct PlaylistsView: View {
                 .environmentObject(model)
         }
         .navigationTitle("Playlists")
-        .tint(PlexTheme.accent)
+        .tint(theme.accent)
         .searchable(text: $searchText, prompt: "Search playlists")
         .toolbar {
             Picker("Filter", selection: $filterMode) {
@@ -7651,11 +7668,20 @@ struct PlaylistsView: View {
             }
             .frame(width: 150)
 
-            Button("Reload") {
+            Button {
                 Task {
                     await model.loadPlaylists()
                     await model.loadSchedules()
                 }
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            .disabled(model.playlistLoading)
+
+            Button {
+                showCreatePlaylist = true
+            } label: {
+                Label("New Playlist", systemImage: "plus")
             }
         }
         .task {
@@ -7677,7 +7703,7 @@ struct PlaylistsView: View {
         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(PlexTheme.softFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(theme.softFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     private func playlistBadge(_ text: String) -> some View {
@@ -7704,16 +7730,28 @@ struct PlaylistsView: View {
 }
 
 struct PlaylistMediaPicker: View {
+    private enum SearchState {
+        case idle
+        case searching(String)
+        case results(String, [MediaItem])
+        case failed(String, String)
+    }
+
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     let playlistName: String?
     let onSaved: () async -> Void
     @State private var name = ""
     @State private var query = ""
-    @State private var results: [MediaItem] = []
+    @State private var searchState = SearchState.idle
     @State private var selection: [MediaItem] = []
     @State private var busy = false
     @State private var error: String?
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -7728,26 +7766,11 @@ struct PlaylistMediaPicker: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { Task { await search() } }
                 Button("Search") { Task { await search() } }
-                    .disabled(busy || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(busy || trimmedQuery.isEmpty)
             }
             if let error { Text(error).foregroundColor(.red).textSelection(.enabled) }
-            if busy { ProgressView() }
-            List(results) { item in
-                Button {
-                    if let index = selection.firstIndex(where: { $0.ratingKey == item.ratingKey }) {
-                        selection.remove(at: index)
-                    } else { selection.append(item) }
-                } label: {
-                    HStack {
-                        Image(systemName: selection.contains(where: { $0.ratingKey == item.ratingKey }) ? "checkmark.circle.fill" : "circle")
-                        Text(item.displayTitle)
-                        Spacer()
-                        Text(item.type ?? "").foregroundColor(.secondary)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(Int(item.ratingKey) == nil || busy)
-            }
+            searchResults
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             Text("\(selection.count) selected")
             if !selection.isEmpty {
                 ScrollView {
@@ -7773,18 +7796,68 @@ struct PlaylistMediaPicker: View {
         }
         .padding(20)
         .frame(minWidth: 540, minHeight: 480)
-        .background(PlexTheme.pageBackground)
+        .background(theme.pageBackground)
         .foregroundColor(.primary)
-        .tint(PlexTheme.accent)
+        .tint(theme.accent)
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        switch searchState {
+        case .idle:
+            Text("Search Plex to find media to add.")
+                .foregroundStyle(.secondary)
+        case .searching(let submittedQuery):
+            ProgressView("Searching for “\(submittedQuery)”…")
+        case .failed(let submittedQuery, let message):
+            VStack(spacing: 8) {
+                Label("Search for “\(submittedQuery)” failed.", systemImage: "exclamationmark.triangle")
+                Text(message).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        case .results(let submittedQuery, let results):
+            if results.isEmpty {
+                Text("No results for “\(submittedQuery)”.")
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Results for “\(submittedQuery)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    List(results) { item in
+                        Button {
+                            if let index = selection.firstIndex(where: { $0.ratingKey == item.ratingKey }) {
+                                selection.remove(at: index)
+                            } else { selection.append(item) }
+                        } label: {
+                            HStack {
+                                Image(systemName: selection.contains(where: { $0.ratingKey == item.ratingKey }) ? "checkmark.circle.fill" : "circle")
+                                Text(item.displayTitle)
+                                Spacer()
+                                Text(item.type ?? "").foregroundColor(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(Int(item.ratingKey) == nil || busy)
+                    }
+                }
+            }
+        }
     }
 
     private func search() async {
-        guard !busy, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let submittedQuery = trimmedQuery
+        guard !busy, !submittedQuery.isEmpty else { return }
         busy = true
         defer { busy = false }
         error = nil
-        do { results = try await model.api.searchPlaylistMedia(query) }
-        catch { self.error = error.localizedDescription }
+        searchState = .searching(submittedQuery)
+
+        do {
+            let results = try await model.api.searchPlaylistMedia(submittedQuery)
+            searchState = .results(submittedQuery, results)
+        } catch {
+            searchState = .failed(submittedQuery, error.localizedDescription)
+        }
     }
 
     private func save() async {
@@ -7806,6 +7879,7 @@ struct PlaylistMediaPicker: View {
 }
 
 struct PlaylistDetailView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var playlist: PlaylistSummary
@@ -7824,6 +7898,22 @@ struct PlaylistDetailView: View {
     @State private var itemPendingRemoval: MediaItem?
     @State private var mutatingPlaylistItemId: Int?
     @State private var showAddMedia = false
+
+    private var editingUnavailable: Bool {
+        isLoading || isDeduplicating || mutatingPlaylistItemId != nil
+    }
+
+    private struct PlaylistEntry: Identifiable {
+        let item: MediaItem
+        let originalIndex: Int
+
+        var id: String {
+            if let playlistItemID = item.playlistItemId {
+                return "entry-\(playlistItemID)"
+            }
+            return "position-\(originalIndex)-\(item.ratingKey)"
+        }
+    }
 
     private var items: [MediaItem] {
         detail?.items ?? []
@@ -7879,10 +7969,12 @@ struct PlaylistDetailView: View {
         .joined(separator: " • ")
     }
 
-    private var filteredItems: [MediaItem] {
+    private var filteredItems: [PlaylistEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        return items.filter { item in
+        let entries = items.enumerated().map { PlaylistEntry(item: $0.element, originalIndex: $0.offset) }
+        return entries.filter { entry in
+            let item = entry.item
             let matchesFilter: Bool
             switch itemFilter {
             case 1:
@@ -7962,13 +8054,15 @@ struct PlaylistDetailView: View {
                         }
 
                         LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
-                            ForEach(Array(filteredItems.enumerated()), id: \.offset) { _, item in
+                            ForEach(filteredItems) { entry in
+                                let item = entry.item
                                 PlaylistMediaCard(
                                     item: item,
                                     editable: !playlist.smart && item.playlistItemId != nil,
                                     canMoveUp: (item.position ?? 1) > 1,
                                     canMoveDown: (item.position ?? detail.itemCount) < detail.itemCount,
-                                    isMutating: mutatingPlaylistItemId == item.playlistItemId,
+                                    isMutating: mutatingPlaylistItemId != nil && mutatingPlaylistItemId == item.playlistItemId,
+                                    editingDisabled: editingUnavailable,
                                     onMoveUp: { move(item, direction: "up") },
                                     onMoveDown: { move(item, direction: "down") },
                                     onRemove: { itemPendingRemoval = item }
@@ -7977,34 +8071,6 @@ struct PlaylistDetailView: View {
                         }
                     }
                     .padding(20)
-                }
-                .searchable(text: $searchText, prompt: "Search this playlist")
-                .toolbar {
-                    Picker("Items", selection: $itemFilter) {
-                        Text("All").tag(0)
-                        Text("Unwatched").tag(1)
-                        Text("Watched").tag(2)
-                        Text("Duplicates").tag(3)
-                    }
-                    .frame(width: 130)
-
-                    if duplicateExtraCount > 0 && !playlist.smart {
-                        Button(isDeduplicating ? "Cleaning…" : "Remove Duplicates") {
-                            confirmDeduplicate = true
-                        }
-                        .disabled(isDeduplicating)
-                    }
-                    Button("Save As New") {
-                        copyName = playlist.title + " Copy"
-                        showCopy = true
-                    }
-                    .disabled(playlist.smart || items.isEmpty)
-                    Button("Rename") { renameText = playlist.title; showRename = true }
-                        .disabled(playlist.smart)
-                    Button("Delete", role: .destructive) { confirmDelete = true }
-                    Button("Reload") { Task { await load() } }
-                        .buttonStyle(.borderedProminent)
-                        .tint(PlexTheme.accent)
                 }
                 .overlay(alignment: .topTrailing) {
                     Text("\(filteredItems.count) shown")
@@ -8021,15 +8087,43 @@ struct PlaylistDetailView: View {
             }
         }
         .navigationTitle(playlist.title)
-        .safeAreaInset(edge: .top) {
-            HStack {
+        .searchable(text: $searchText, prompt: "Search this playlist")
+        .toolbar {
+            Picker("Items", selection: $itemFilter) {
+                Text("All").tag(0)
+                Text("Unwatched").tag(1)
+                Text("Watched").tag(2)
+                Text("Duplicates").tag(3)
+            }
+            .frame(width: 130)
+            .disabled(detail == nil)
+
+            Button {
+                showAddMedia = true
+            } label: {
+                Label("Add Media", systemImage: "plus")
+            }
+            .disabled(playlist.smart || detail == nil || editingUnavailable)
+
+            Menu {
                 Button("Reload") { Task { await load() } }
-                Button("Add Media") { showAddMedia = true }.disabled(playlist.smart)
-                Button("Rename") { renameText = playlist.title; showRename = true }.disabled(playlist.smart)
-                Button("Duplicate") { copyName = playlist.title + " Copy"; showCopy = true }.disabled(playlist.smart || items.isEmpty)
-                Spacer()
+                    .disabled(isLoading)
+                Button("Rename") { renameText = playlist.title; showRename = true }
+                    .disabled(playlist.smart)
+                Button("Duplicate") { copyName = playlist.title + " Copy"; showCopy = true }
+                    .disabled(playlist.smart || items.isEmpty)
+                if duplicateExtraCount > 0 && !playlist.smart {
+                    Button(isDeduplicating ? "Cleaning…" : "Remove Duplicates") {
+                        confirmDeduplicate = true
+                    }
+                    .disabled(isDeduplicating)
+                }
+                Divider()
                 Button("Delete Playlist", role: .destructive) { confirmDelete = true }
-            }.padding().background(.bar)
+            } label: {
+                Label("Playlist Actions", systemImage: "ellipsis.circle")
+            }
+            .disabled(editingUnavailable)
         }
         .sheet(isPresented: $showAddMedia) {
             PlaylistMediaPicker(playlistName: playlist.title) {
@@ -8058,7 +8152,7 @@ struct PlaylistDetailView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(PlexTheme.accent)
+                    .tint(theme.accent)
                     .disabled(
                         copyName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || copyName.trimmingCharacters(in: .whitespacesAndNewlines) == playlist.title
@@ -8067,9 +8161,9 @@ struct PlaylistDetailView: View {
             }
             .padding(20)
             .frame(width: 440)
-            .background(PlexTheme.pageBackground)
+            .background(theme.pageBackground)
             .foregroundColor(.primary)
-            .tint(PlexTheme.accent)
+            .tint(theme.accent)
         }
         .sheet(isPresented: $showRename) {
             VStack(alignment: .leading, spacing: 16) {
@@ -8090,15 +8184,15 @@ struct PlaylistDetailView: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent).tint(PlexTheme.accent)
+                    .buttonStyle(.borderedProminent).tint(theme.accent)
                     .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || renameText == playlist.title)
                 }
             }
             .padding(20)
             .frame(width: 420)
-            .background(PlexTheme.pageBackground)
+            .background(theme.pageBackground)
             .foregroundColor(.primary)
-            .tint(PlexTheme.accent)
+            .tint(theme.accent)
         }
         .confirmationDialog(
             "Remove item from \(playlist.title)?",
@@ -8125,12 +8219,12 @@ struct PlaylistDetailView: View {
             titleVisibility: .visible
         ) {
             Button("Remove \(duplicateExtraCount) Duplicate\(duplicateExtraCount == 1 ? "" : "s")") {
+                guard !editingUnavailable else { return }
                 isDeduplicating = true
                 Task {
-                    if await model.deduplicatePlaylist(playlist) != nil {
-                        await load()
-                    }
-                    isDeduplicating = false
+                    defer { isDeduplicating = false }
+                    let succeeded = await model.deduplicatePlaylist(playlist) != nil
+                    await reloadAfterMutation(succeeded: succeeded)
                 }
             }
             Button("Cancel", role: .cancel) { }
@@ -8155,13 +8249,12 @@ struct PlaylistDetailView: View {
     }
 
     private func mutate(_ item: MediaItem, operation: @escaping () async -> Bool) {
-        guard mutatingPlaylistItemId == nil else { return }
-        mutatingPlaylistItemId = item.playlistItemId
+        guard !editingUnavailable, let itemID = item.playlistItemId else { return }
+        mutatingPlaylistItemId = itemID
         Task {
-            if await operation() {
-                await load()
-            }
-            mutatingPlaylistItemId = nil
+            defer { mutatingPlaylistItemId = nil }
+            let succeeded = await operation()
+            await reloadAfterMutation(succeeded: succeeded)
         }
     }
 
@@ -8185,14 +8278,24 @@ struct PlaylistDetailView: View {
         return "\(hours)h \(remainder)m"
     }
 
-    private func load() async {
+    private func reloadAfterMutation(succeeded: Bool) async {
+        await load(preservingMutationError: !succeeded)
+        await model.loadPlaylists()
+    }
+
+    private func load(preservingMutationError: Bool = false) async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         do {
             detail = try await model.api.playlistDetail(name: playlist.title)
-            model.error = nil
+            if !preservingMutationError {
+                model.error = nil
+            }
         } catch {
-            model.error = error.localizedDescription
+            if !preservingMutationError {
+                model.error = error.localizedDescription
+            }
         }
     }
 }
@@ -8204,6 +8307,7 @@ struct PlaylistMediaCard: View {
     var canMoveUp = false
     var canMoveDown = false
     var isMutating = false
+    var editingDisabled = false
     var onMoveUp: (() -> Void)? = nil
     var onMoveDown: (() -> Void)? = nil
     var onRemove: (() -> Void)? = nil
@@ -8292,7 +8396,7 @@ struct PlaylistMediaCard: View {
                     } label: {
                         Image(systemName: "arrow.up")
                     }
-                    .disabled(!canMoveUp || isMutating)
+                    .disabled(!canMoveUp)
                     .help("Move up")
 
                     Button {
@@ -8300,7 +8404,7 @@ struct PlaylistMediaCard: View {
                     } label: {
                         Image(systemName: "arrow.down")
                     }
-                    .disabled(!canMoveDown || isMutating)
+                    .disabled(!canMoveDown)
                     .help("Move down")
 
                     Spacer()
@@ -8318,6 +8422,7 @@ struct PlaylistMediaCard: View {
                     }
                 }
                 .buttonStyle(.bordered)
+                .disabled(editingDisabled || isMutating)
             }
         }
         .padding(10)
@@ -8327,6 +8432,7 @@ struct PlaylistMediaCard: View {
 }
 
 struct MovieCuratorView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
 
     @State private var genre = ""
@@ -8357,10 +8463,10 @@ struct MovieCuratorView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Movie Curator")
                             .font(.largeTitle.bold())
-                            .foregroundColor(PlexTheme.contentPrimary)
+                            .foregroundColor(.primary)
                         Text("Filter your Plex movie library and build a playlist from the results.")
                             .font(.subheadline)
-                            .foregroundColor(PlexTheme.contentSecondary)
+                            .foregroundColor(.secondary)
                     }
 
                     Spacer()
@@ -8368,10 +8474,10 @@ struct MovieCuratorView: View {
                     if !previewItems.isEmpty {
                         Text("\(previewItems.count) matches")
                             .font(.subheadline.bold())
-                            .foregroundColor(PlexTheme.contentPrimary)
+                            .foregroundColor(.primary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(PlexTheme.accent.opacity(0.16), in: Capsule())
+                            .background(theme.accent.opacity(0.16), in: Capsule())
                     }
                 }
 
@@ -8397,7 +8503,7 @@ struct MovieCuratorView: View {
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text("Watch state")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundColor(PlexTheme.contentPrimary)
+                                        .foregroundColor(.primary)
                                     Picker("Watch state", selection: $watchMode) {
                                         Text("Any").tag(0)
                                         Text("Unwatched").tag(1)
@@ -8435,7 +8541,7 @@ struct MovieCuratorView: View {
                                 Label("Preview", systemImage: "eye")
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(PlexTheme.accent)
+                            .tint(theme.accent)
 
                             Button {
                                 if validate() {
@@ -8457,7 +8563,7 @@ struct MovieCuratorView: View {
                         HStack {
                             Text("Preview")
                                 .font(.title3.bold())
-                                .foregroundColor(PlexTheme.contentPrimary)
+                                .foregroundColor(.primary)
                             Spacer()
                             if isLoading {
                                 ProgressView()
@@ -8477,13 +8583,13 @@ struct MovieCuratorView: View {
                                 VStack(spacing: 12) {
                                     Image(systemName: "film.stack")
                                         .font(.system(size: 46))
-                                        .foregroundColor(PlexTheme.accent)
+                                        .foregroundColor(theme.accent)
                                     Text("Choose filters and preview your movie lineup.")
                                         .font(.headline)
-                                        .foregroundColor(PlexTheme.contentPrimary)
+                                        .foregroundColor(.primary)
                                     Text("Matching movies will appear here.")
                                         .font(.caption)
-                                        .foregroundColor(PlexTheme.contentSecondary)
+                                        .foregroundColor(.secondary)
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 420)
                             } else {
@@ -8497,10 +8603,10 @@ struct MovieCuratorView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: 500, alignment: .topLeading)
-                    .background(PlexTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(PlexTheme.cardBorder, lineWidth: 1)
+                            .stroke(theme.cardBorder, lineWidth: 1)
                     )
                 }
             }
@@ -8509,7 +8615,7 @@ struct MovieCuratorView: View {
             .padding(.vertical, 24)
             .frame(maxWidth: .infinity, alignment: .top)
         }
-        .background(PlexTheme.pageBackground)
+        .background(theme.pageBackground)
         .groupBoxStyle(PlexCardGroupBoxStyle())
         .navigationTitle("Movie Curator")
         .alert(isPresented: $confirmCreate) {
@@ -8532,7 +8638,7 @@ struct MovieCuratorView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)
                 .font(.caption.weight(.semibold))
-                .foregroundColor(PlexTheme.contentPrimary)
+                .foregroundColor(.primary)
             TextField(placeholder, text: text)
                 .foregroundColor(.primary)
                 .textFieldStyle(.roundedBorder)
@@ -8684,6 +8790,7 @@ struct MovieCuratorView: View {
 }
 
 struct WishlistView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
 
     struct Draft: Identifiable, Hashable {
@@ -8772,7 +8879,7 @@ struct WishlistView: View {
                     Label("New Wishlist", systemImage: "plus")
                 }
                 .buttonStyle(.bordered)
-                .foregroundColor(PlexTheme.contentPrimary)
+                .foregroundColor(.primary)
 
                 Button {
                     beginEditSettings()
@@ -8780,7 +8887,7 @@ struct WishlistView: View {
                     Label("Settings", systemImage: "slider.horizontal.3")
                 }
                 .buttonStyle(.bordered)
-                .foregroundColor(PlexTheme.contentPrimary)
+                .foregroundColor(.primary)
                 .disabled(response == nil)
 
                 Spacer()
@@ -8794,7 +8901,7 @@ struct WishlistView: View {
                     )
                 }
                 .buttonStyle(.bordered)
-                .foregroundColor(PlexTheme.contentPrimary)
+                .foregroundColor(.primary)
                 .disabled(response == nil || isDiscovering || (response?.keywords.isEmpty ?? true))
 
                 if !playlistMatches.isEmpty {
@@ -8804,7 +8911,7 @@ struct WishlistView: View {
                         Label("Import \(playlistMatches.count) Match\(playlistMatches.count == 1 ? "" : "es")", systemImage: "square.and.arrow.down")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(PlexTheme.accent)
+                    .tint(theme.accent)
                 }
             }
             .padding()
@@ -8832,11 +8939,11 @@ struct WishlistView: View {
                         Label("Add Item", systemImage: "plus")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(PlexTheme.accent)
+                    .tint(theme.accent)
 
                     Button("Reload") { Task { await loadSelectedWishlist() } }
                         .buttonStyle(.bordered)
-                        .foregroundColor(PlexTheme.contentPrimary)
+                        .foregroundColor(.primary)
                 }
                 .padding(.horizontal)
                 .padding(.bottom)
@@ -8887,7 +8994,7 @@ struct WishlistView: View {
                         beginCreateWishlist()
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(PlexTheme.accent)
+                    .tint(theme.accent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -8903,7 +9010,7 @@ struct WishlistView: View {
                             Label("Edit", systemImage: "pencil")
                         }
                         .buttonStyle(.bordered)
-                        .foregroundColor(PlexTheme.contentPrimary)
+                        .foregroundColor(.primary)
 
                         Button(role: .destructive) {
                             delete(entry)
@@ -8917,9 +9024,9 @@ struct WishlistView: View {
             }
         }
         .navigationTitle("Wishlist")
-        .background(PlexTheme.pageBackground)
-        .foregroundColor(PlexTheme.contentPrimary)
-        .tint(PlexTheme.accent)
+        .background(theme.pageBackground)
+        .foregroundColor(.primary)
+        .tint(theme.accent)
         .groupBoxStyle(PlexCardGroupBoxStyle())
         .searchable(text: $searchText, prompt: "Search selected wishlist")
         .toolbar {
@@ -8955,7 +9062,7 @@ struct WishlistView: View {
                         saveEditor()
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(PlexTheme.accent)
+                    .tint(theme.accent)
                     .disabled(
                         isSaving
                         || editorTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -8965,9 +9072,9 @@ struct WishlistView: View {
             }
             .padding(22)
             .frame(width: 440)
-            .background(PlexTheme.pageBackground)
-            .foregroundColor(PlexTheme.contentPrimary)
-            .tint(PlexTheme.accent)
+            .background(theme.pageBackground)
+            .foregroundColor(.primary)
+            .tint(theme.accent)
         }
         .sheet(isPresented: $settingsPresented) {
             VStack(alignment: .leading, spacing: 16) {
@@ -9010,7 +9117,7 @@ struct WishlistView: View {
                         Task { await saveWishlistSettings() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(PlexTheme.accent)
+                    .tint(theme.accent)
                     .disabled(
                         isSaving
                         || settingsName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -9020,9 +9127,9 @@ struct WishlistView: View {
             }
             .padding(22)
             .frame(width: 520)
-            .background(PlexTheme.pageBackground)
-            .foregroundColor(PlexTheme.contentPrimary)
-            .tint(PlexTheme.accent)
+            .background(theme.pageBackground)
+            .foregroundColor(.primary)
+            .tint(theme.accent)
         }
         .alert("Delete this wishlist?", isPresented: $confirmDeleteWishlist) {
             Button("Cancel", role: .cancel) {}
@@ -9537,6 +9644,7 @@ struct HistoryView: View {
 }
 
 struct HealthView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @State private var filterMode = 1
     @State private var searchText = ""
@@ -9648,7 +9756,7 @@ struct HealthView: View {
             }
         }
         .navigationTitle("Health")
-        .tint(PlexTheme.accent)
+        .tint(theme.accent)
         .searchable(text: $searchText, prompt: "Search diagnostics")
         .toolbar {
             Picker("Show", selection: $filterMode) {
@@ -9718,6 +9826,7 @@ struct HealthView: View {
 }
 
 struct AutomationView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
     @ObservedObject private var storeAutomation = StoreAutomationManager.shared
     @ObservedObject private var storeScheduler = StoreAutomationScheduler.shared
@@ -9741,7 +9850,7 @@ struct AutomationView: View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.title3)
-                .foregroundColor(PlexTheme.accent)
+                .foregroundColor(theme.accent)
                 .frame(width: 26)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.caption2).foregroundColor(.secondary)
@@ -9751,7 +9860,7 @@ struct AutomationView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(PlexTheme.softFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(theme.softFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var storeAutomationView: some View {
@@ -9993,7 +10102,7 @@ struct AutomationView: View {
                 HStack(alignment: .center, spacing: 14) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(job.loaded ? Color.green.opacity(0.10) : PlexTheme.softFill)
+                            .fill(job.loaded ? Color.green.opacity(0.10) : theme.softFill)
                         Image(systemName: job.loaded ? "checkmark.circle.fill" : "clock.badge.exclamationmark")
                             .foregroundColor(job.loaded ? .green : .secondary)
                     }
@@ -10246,8 +10355,9 @@ struct LogsView: View {
 }
 
 struct SettingsView: View {
+    @Environment(\.plexTheme) private var theme
     @EnvironmentObject var model: AppModel
-    @AppStorage(PlexAppearance.preferenceKey) private var appearance = PlexAppearance.midnightAmber
+    @AppStorage(PlexAppearance.preferenceKey) private var appearance = PlexAppearance.system
 
     @State private var plexURL = "http://127.0.0.1:32400"
     @State private var plexToken = ""
@@ -10509,7 +10619,7 @@ struct SettingsView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Settings")
-        .tint(PlexTheme.accent)
+        .tint(theme.accent)
         .task {
             await loadPlexSettings()
         }
