@@ -2,6 +2,14 @@
 
 This project uses milestone tags for major Plex Curator releases.
 
+## 13.2.28
+
+- Follow macOS system appearance by default and retain saved theme choices.
+- Simplify playlist actions and search, preserve media selections across searches, and keep playlist cards attached to their Plex entries.
+- Report partial playlist removals and reload from Plex after item edits.
+- Keep dashboard connection status independent of diagnostics and station failures.
+- Prevent concurrent API and CLI configuration edits from silently overwriting one another and protect first-run wishlist initialization.
+
 ## 13.2.27
 
 - Restored visible playlist management controls, refresh, search, sorting, and loading/error states.
