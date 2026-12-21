@@ -13,11 +13,11 @@ import sys
 import threading
 import time
 import uuid
-import requests
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+import requests
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
@@ -1243,7 +1243,7 @@ def _duplicate_job_snapshot(job):
 
 
 def _run_duplicate_job(job_id, path, recursive, event):
-    from duplicate_scan import scan, ScanCancelled
+    from duplicate_scan import ScanCancelled, scan
 
     def progress(phase, current, total):
         with _duplicate_lock:
@@ -1278,8 +1278,16 @@ def duplicate_job_start(request: DuplicateScanRequest, _authorized: bool = Depen
             _duplicate_jobs.pop(next(iter(_duplicate_jobs)))
         job_id = uuid.uuid4().hex
         event = threading.Event()
-        job = dict(id=job_id, status="queued", phase="queued", current=0, total=None,
-                   result=None, error=None, cancel_event=event)
+        job = {
+            "id": job_id,
+            "status": "queued",
+            "phase": "queued",
+            "current": 0,
+            "total": None,
+            "result": None,
+            "error": None,
+            "cancel_event": event,
+        }
         _duplicate_jobs[job_id] = job
         snapshot = _duplicate_job_snapshot(job)
     threading.Thread(target=_run_duplicate_job,
@@ -2329,7 +2337,7 @@ def playlist_copy_selection(
         raise HTTPException(status_code=422, detail="No selected playlist items were found.")
 
     missing = requested - {
-        int(getattr(item, "playlistItemID"))
+        int(item.playlistItemID)
         for item in selected
         if getattr(item, "playlistItemID", None) is not None
     }
@@ -2457,7 +2465,7 @@ def playlist_remove_items(
 
     items = list(playlist.items())
     available = {
-        int(getattr(item, "playlistItemID"))
+        int(item.playlistItemID)
         for item in items
         if getattr(item, "playlistItemID", None) is not None
     }
