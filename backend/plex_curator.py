@@ -3,25 +3,23 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
-import fnmatch
 import fcntl
+import fnmatch
+import hashlib
 import json
 import os
 import random
 import re
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-import sqlite3
-import sys
-from collections import Counter
-from collections import deque
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from dotenv import load_dotenv
 from plexapi.exceptions import NotFound
@@ -484,7 +482,7 @@ def parse_dt(value):
     else:
         try:
             dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except Exception:
+        except ValueError:
             return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
@@ -520,7 +518,7 @@ def numeric(item, attr):
     try:
         v = getattr(item, attr, None)
         return float(v) if v is not None else None
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return None
 
 def item_label(item):
@@ -4424,7 +4422,7 @@ def cmd_doctor(args):
 
     try:
         import dotenv
-        report("PASS", "python-dotenv", "installed")
+        report("PASS", "python-dotenv", getattr(dotenv, "__version__", "installed"))
     except Exception as exc:
         report("FAIL", "python-dotenv", str(exc))
 

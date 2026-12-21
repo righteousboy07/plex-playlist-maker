@@ -1,8 +1,8 @@
-from datetime import datetime, timezone
 import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +43,25 @@ def test_runtime_path_honors_environment_override(tmp_path, monkeypatch):
         "PLEX_CURATOR_CONFIG_DIR",
         tmp_path / "fallback",
     ) == override
+
+
+def test_parse_dt_handles_invalid_and_timezone_values():
+    assert core.parse_dt("not-a-date") is None
+    assert core.parse_dt("2026-12-21T14:08:23-05:00") == datetime(
+        2026,
+        12,
+        21,
+        19,
+        8,
+        23,
+        tzinfo=timezone.utc,
+    )
+
+
+def test_numeric_returns_none_for_invalid_values():
+    item = SimpleNamespace(rating="not-a-number")
+
+    assert core.numeric(item, "rating") is None
 
 
 def test_app_store_doctor_runs_in_process(monkeypatch):
