@@ -1111,6 +1111,25 @@ final class APIClient {
         }
     }
 
+    // Watch Party local room prototype. All requests (including reads) use the admin key.
+    func watchPartyRooms() async throws -> WatchPartyRoomsResponse {
+        try await request("/api/v1/watch-party/rooms", authenticated: true)
+    }
+
+    func createWatchPartyRoom(name: String, ratingKey: Int) async throws -> WatchPartyRoom {
+        let body = try encoder.encode(WatchPartyCreateRequest(name: name, ratingKey: ratingKey))
+        return try await request("/api/v1/watch-party/rooms", method: "POST", body: body, authenticated: true)
+    }
+
+    func commandWatchParty(room: WatchPartyRoom, action: String, position: Int?) async throws -> WatchPartyRoom {
+        let body = try encoder.encode(WatchPartyCommandRequest(action: action, expectedRevision: room.revision, positionMs: position))
+        return try await request("/api/v1/watch-party/rooms/\(room.id)/commands", method: "POST", body: body, authenticated: true)
+    }
+
+    func removeWatchPartyRoom(id: String) async throws -> WatchPartyRemoveResponse {
+        try await request("/api/v1/watch-party/rooms/\(id)", method: "DELETE", authenticated: true)
+    }
+
     func ping() async throws -> PingResponse {
         try await request("/api/v1/ping")
     }
@@ -3052,6 +3071,7 @@ struct RootView: View {
                     NavigationLink(destination: DashboardView()) { Label("Dashboard", systemImage: "square.grid.2x2") }
                     NavigationLink(destination: StationsView()) { Label("Stations", systemImage: "tv") }
                     NavigationLink(destination: SchedulesView()) { Label("Schedules", systemImage: "calendar") }
+                    NavigationLink(destination: WatchPartyView()) { Label("Watch Party", systemImage: "person.2") }
                     NavigationLink(destination: PlaylistsView()) { Label("Playlists", systemImage: "rectangle.stack") }
                     NavigationLink(destination: WishlistView()) { Label("Wishlist", systemImage: "checklist") }
                     NavigationLink(destination: HistoryView()) { Label("History", systemImage: "clock.arrow.circlepath") }

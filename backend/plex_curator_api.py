@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 import plex_curator as core
+from watch_party import Media as WatchPartyMedia, RoomRegistry, host_router
 
 API_VERSION = "1.17"
 API_KEY_FILE = core.CONFIG_DIR / "api.key"
@@ -2758,3 +2759,33 @@ def security():
         "mutation_auth": "X-Plex-Curator-Key",
         "api_key_file": str(API_KEY_FILE),
     }
+
+
+# Watch Party host controls are deliberately kept on the existing localhost API.
+# The participant gateway must not be mounted here or receive the admin API key.
+_watch_party_rooms = RoomRegistry()
+
+
+def _resolve_watch_party_media(rating_key: int) -> WatchPartyMedia:
+    try:
+        plex = core.connect()
+    except (Exception, SystemExit) as exc:
+        raise HTTPException(status_code=503, detail="Plex connection unavailable.") from exc
+    try:
+        item = plex.fetchItem(rating_key)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Plex media could not be loaded.") from exc
+    if getattr(item, "type", "") not in {"movie", "episode"}:
+        raise HTTPException(status_code=422, detail="Select a Plex movie or episode.")
+    try:
+        return WatchPartyMedia(
+            server_id=str(plex.machineIdentifier or ""),
+            rating_key=int(item.ratingKey),
+            title=str(item.title or ""),
+            duration_ms=int(item.duration or 0),
+        )
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Media has no usable playback identity or duration.") from exc
+
+
+app.include_router(host_router(_watch_party_rooms, require_api_key, _resolve_watch_party_media))
