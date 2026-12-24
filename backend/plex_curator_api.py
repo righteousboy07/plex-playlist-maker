@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import secrets
 import sqlite3
 import subprocess
 import sys
@@ -20,11 +19,15 @@ from typing import Optional
 import requests
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
 import plex_curator as core
+from local_api_key import key_matches, read_or_create_api_key
+from watch_party import Media as WatchPartyMedia, RoomRegistry, host_router
+from watch_party_playback import PlaybackCoordinator, PlexCompanionDiscovery, playback_router
 
-API_VERSION = "1.17"
+API_VERSION = "1.18"
 API_KEY_FILE = core.CONFIG_DIR / "api.key"
 LAUNCHD_MANAGER = (
     core.APP_DIR / "plex-curator-launchd"
@@ -41,6 +44,9 @@ app = FastAPI(
     version=API_VERSION,
     description="Localhost-only API for Plex Curator.",
 )
+
+# Bind only to loopback, and reject arbitrary Host headers (DNS rebinding).
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"], www_redirect=False)
 
 MEDIA_SCAN_JOB_LIMIT = 20
 _media_scan_jobs = {}
@@ -296,20 +302,17 @@ class StationUpdateRequest(BaseModel):
 
 def ensure_api_key() -> str:
     core.ensure_config()
-    if not API_KEY_FILE.exists():
-        API_KEY_FILE.write_text(secrets.token_urlsafe(32) + "\n", encoding="utf-8")
-        API_KEY_FILE.chmod(0o600)
-    else:
-        mode = API_KEY_FILE.stat().st_mode & 0o777
-        if mode != 0o600:
-            API_KEY_FILE.chmod(0o600)
-    return API_KEY_FILE.read_text(encoding="utf-8").strip()
+    return read_or_create_api_key(API_KEY_FILE)
+
 
 def require_api_key(
     x_plex_curator_key: Optional[str] = Header(default=None, alias="X-Plex-Curator-Key"),
 ):
-    expected = ensure_api_key()
-    if not x_plex_curator_key or not secrets.compare_digest(x_plex_curator_key, expected):
+    try:
+        expected = ensure_api_key()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Local API key is unavailable.") from exc
+    if not key_matches(x_plex_curator_key, expected):
         raise HTTPException(status_code=401, detail="Missing or invalid Plex Curator API key.")
     return True
 
@@ -2758,3 +2761,44 @@ def security():
         "mutation_auth": "X-Plex-Curator-Key",
         "api_key_file": str(API_KEY_FILE),
     }
+
+
+# Watch Party host controls are deliberately kept on the existing localhost API.
+# The participant gateway must not be mounted here or receive the admin API key.
+_watch_party_rooms = RoomRegistry()
+
+
+def _resolve_watch_party_media(rating_key: int) -> WatchPartyMedia:
+    try:
+        plex = core.connect()
+    except (Exception, SystemExit) as exc:
+        raise HTTPException(status_code=503, detail="Plex connection unavailable.") from exc
+    try:
+        item = plex.fetchItem(rating_key)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Plex media could not be loaded.") from exc
+    if getattr(item, "type", "") not in {"movie", "episode"}:
+        raise HTTPException(status_code=422, detail="Select a Plex movie or episode.")
+    try:
+        return WatchPartyMedia(
+            server_id=str(plex.machineIdentifier or ""),
+            rating_key=int(item.ratingKey),
+            title=str(item.title or ""),
+            duration_ms=int(item.duration or 0),
+        )
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Media has no usable playback identity or duration.") from exc
+
+
+def _watch_party_configuration_stamp():
+    stat_result = core.CONFIG_FILE.stat()
+    return (stat_result.st_dev, stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns)
+
+
+_watch_party_playback = PlaybackCoordinator(
+    _watch_party_rooms,
+    PlexCompanionDiscovery(lambda: core.connect(), _watch_party_configuration_stamp),
+)
+app.include_router(host_router(_watch_party_rooms, require_api_key, _resolve_watch_party_media, native_playback=True))
+app.include_router(playback_router(_watch_party_playback, require_api_key))
+app.router.add_event_handler("shutdown", _watch_party_playback.close)

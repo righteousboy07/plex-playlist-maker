@@ -5,6 +5,7 @@ on:
     paths:
       - "backend/**"
       - "scripts/**"
+      - ".node-version"
       - ".github/workflows/backend-tests.yml"
       - ".github/workflows/deployment-validation.yml"
       - ".github/workflows/release.yml"
@@ -12,6 +13,7 @@ on:
     paths:
       - "backend/**"
       - "scripts/**"
+      - ".node-version"
       - ".github/workflows/backend-tests.yml"
       - ".github/workflows/deployment-validation.yml"
       - ".github/workflows/release.yml"
@@ -24,15 +26,16 @@ jobs:
         python-version: ["3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".node-version"
       - name: Node version
         run: node --version
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+          check-latest: true
           cache: pip
           cache-dependency-path: |
             backend/requirements.txt
@@ -42,13 +45,13 @@ jobs:
         run: pip install -r requirements-dev.txt
       - name: Compile Python
         working-directory: backend
-        run: python -m compileall -q plex_curator.py plex_curator_api.py launchd-manager.py
+        run: python -m compileall -q .
       - name: CLI parser smoke test
         working-directory: backend
         run: python plex_curator.py --help >/dev/null
       - name: Run tests
         working-directory: backend
-        run: pytest -q
+        run: python -m pytest -q
 
       - name: Validate deployment scripts
         run: |

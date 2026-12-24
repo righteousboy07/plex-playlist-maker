@@ -1,0 +1,51 @@
+name: Dependency vulnerability audit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 8 * * 1'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+        profile: [runtime, dev, build, audit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          check-latest: true
+      - name: Resolve dependencies in isolated environment
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          python -m venv "$RUNNER_TEMP/audit-target"
+          "$RUNNER_TEMP/audit-target/bin/python" -m pip install --upgrade pip
+          case "$PROFILE" in
+            runtime) requirements=backend/requirements.txt ;;
+            dev) requirements=backend/requirements-dev.txt ;;
+            build) requirements=backend/requirements-build.txt ;;
+            audit) requirements=backend/requirements-audit.txt ;;
+          esac
+          "$RUNNER_TEMP/audit-target/bin/python" -m pip install -r "$requirements"
+      - name: Scan exact installed versions
+        run: bash scripts/audit-python-environment.sh "$RUNNER_TEMP/audit-target/bin/python" "$RUNNER_TEMP/audit-report"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: dependency-audit-${{ matrix.python-version }}-${{ matrix.profile }}
+          path: ${{ runner.temp }}/audit-report
+          if-no-files-found: warn

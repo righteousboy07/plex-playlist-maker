@@ -10,6 +10,8 @@ on:
       - "backend/**"
       - "macos/**"
       - "scripts/build-installer.sh"
+      - "scripts/audit-python-environment.sh"
+      - ".node-version"
       - "scripts/package/**"
       - ".github/workflows/installer-build.yml"
   pull_request:
@@ -17,6 +19,8 @@ on:
       - "backend/**"
       - "macos/**"
       - "scripts/build-installer.sh"
+      - "scripts/audit-python-environment.sh"
+      - ".node-version"
       - "scripts/package/**"
       - ".github/workflows/installer-build.yml"
 
@@ -34,8 +38,8 @@ jobs:
             python_arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".node-version"
       - name: Node version
@@ -44,9 +48,10 @@ jobs:
       - name: Runner architecture
         run: uname -m
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          check-latest: true
           architecture: ${{ matrix.python_arch }}
 
       - name: Verify optional signing arguments on macOS Bash
@@ -70,7 +75,7 @@ jobs:
           find "$EXPANDED" -path "*/Applications/PlexCurator/plex-curator-api" -type f -print -quit | grep -q .
           find "$EXPANDED" -path "*/Applications/PlexCurator/plex-curator-launchd" -type f -print -quit | grep -q .
 
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: plex-curator-installer-${{ matrix.name }}
           path: dist/installer/*.pkg

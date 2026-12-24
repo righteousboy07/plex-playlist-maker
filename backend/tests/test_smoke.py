@@ -327,7 +327,7 @@ def test_playlist_diff_counts_items():
 
 
 def test_api_routes_are_registered():
-    paths = {route.path for route in api.app.routes}
+    paths = set(api.app.openapi()["paths"])
     assert "/api/v1/ping" in paths
     assert "/api/v1/status" in paths
     assert "/api/v1/config/plex" in paths
@@ -1265,7 +1265,7 @@ def test_apply_media_organization_moves_medium_confidence_file(tmp_path, monkeyp
 
 
 def test_media_organizer_api_routes_registered():
-    paths = {route.path for route in api.app.routes}
+    paths = set(api.app.openapi()["paths"])
     assert "/api/v1/media-organizer/scan" in paths
     assert "/api/v1/media-organizer/apply" in paths
 
@@ -1326,7 +1326,7 @@ def test_medium_confidence_plan_does_not_extract_review_frames(tmp_path, monkeyp
 
 
 def test_media_organizer_frame_route_registered():
-    paths = {route.path for route in api.app.routes}
+    paths = set(api.app.openapi()["paths"])
     assert "/api/v1/media-organizer/frame/{cache_key}/{frame_name}" in paths
 
 
@@ -1487,7 +1487,7 @@ def test_single_file_analysis_generates_frames_for_mystery_clip(tmp_path, monkey
 
 
 def test_media_organizer_analyze_route_registered():
-    paths = {route.path for route in api.app.routes}
+    paths = set(api.app.openapi()["paths"])
     assert "/api/v1/media-organizer/analyze" in paths
 
 
@@ -1666,7 +1666,7 @@ def test_resolve_media_organizer_excludes_merges_presets_and_explicit(tmp_path, 
 
 
 def test_media_organizer_preset_api_routes_registered():
-    paths = {route.path for route in api.app.routes}
+    paths = set(api.app.openapi()["paths"])
     assert "/api/v1/media-organizer/presets" in paths
     assert "/api/v1/media-organizer/presets/{preset_id}" in paths
 
@@ -1825,7 +1825,7 @@ def test_media_scan_job_runner_cancels(monkeypatch):
 
 
 def test_media_scan_job_routes_registered():
-    paths = {route.path for route in api.app.routes}
+    paths = set(api.app.openapi()["paths"])
     assert "/api/v1/media-organizer/scan-jobs" in paths
     assert "/api/v1/media-organizer/scan-jobs/{job_id}" in paths
     assert "/api/v1/media-organizer/scan-jobs/{job_id}/cancel" in paths
@@ -1891,7 +1891,7 @@ def test_media_review_uses_native_preview_when_ffmpeg_is_missing(tmp_path, monke
 def test_ping_through_real_asgi_request():
     from fastapi.testclient import TestClient
 
-    with TestClient(api.app) as client:
+    with TestClient(api.app, base_url="http://127.0.0.1") as client:
         for _ in range(2):
             response = client.get("/api/v1/ping")
             assert response.status_code == 200
