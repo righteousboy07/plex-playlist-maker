@@ -302,6 +302,7 @@ struct WatchPartyView: View {
         case "unreachable": return "Temporarily unreachable"
         case "disconnected": return "Disconnected; link again"
         case "media_changed_or_unavailable": return "Media changed or unavailable; link again"
+        case "configuration_changed": return "Plex settings changed; link again"
         case "room_ended": return "Room ended"
         case "room_expired": return "Room expired"
         default: return status.replacingOccurrences(of: "_", with: " ").capitalized

@@ -47,6 +47,9 @@ echo "Building sandbox-contained Python API runtime..."
 python3 -m venv "$PYENV"
 "$PYENV/bin/python" -m pip install --upgrade pip
 "$PYENV/bin/python" -m pip install -r "$REPO_ROOT/backend/requirements-build.txt"
+if [[ "${CI:-}" == "true" || "${PLEX_CURATOR_AUDIT_DEPENDENCIES:-0}" == "1" ]]; then
+  bash "$REPO_ROOT/scripts/audit-python-environment.sh" "$PYENV/bin/python"
+fi
 
 "$PYENV/bin/pyinstaller" \
   --noconfirm \

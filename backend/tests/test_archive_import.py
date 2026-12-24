@@ -160,7 +160,7 @@ def test_apply_rar_import_copies_preserved_tree_and_avoids_overwrite(tmp_path, m
 
 
 def test_archive_import_api_routes_registered():
-    paths = {route.path for route in api.app.routes}
+    paths = set(api.app.openapi()["paths"])
     assert "/api/v1/media-organizer/archive-import/status" in paths
     assert "/api/v1/media-organizer/archive-import/preview" in paths
     assert "/api/v1/media-organizer/archive-import/apply" in paths

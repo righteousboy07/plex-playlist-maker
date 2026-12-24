@@ -110,7 +110,7 @@ Playback routes:
 
 Snapshot positions and drift are milliseconds. Device state is reported as
 linked, correcting, in_sync, buffering, unreachable, disconnected,
-media_changed_or_unavailable, room_ended, room_expired or unlinked.
+media_changed_or_unavailable, configuration_changed, room_ended, room_expired or unlinked.
 A successful HTTP host command changes the room target, not a guarantee
 that every client executed it. Status is determined by observations.
 
@@ -152,3 +152,14 @@ Reference: [PlexAPI client documentation](https://python-plexapi.readthedocs.io/
 [Plex's Watch Together announcement](https://forums.plex.tv/t/watch-together-is-back-what-else-did-we-ship-in-2026/947326),
 [Apple AVPlayerViewController](https://developer.apple.com/documentation/avkit/avplayerviewcontroller),
 [Plex remote playback requirements](https://support.plex.tv/articles/requirements-for-remote-playback-of-personal-media/).
+
+### Security review
+
+The local admin API accepts loopback Host headers only and creates its key
+atomically with owner-only permissions. Playback commands use discovered
+player identifiers, explicit boolean consent, matching active media, no HTTP
+redirects, and a configuration generation check before control requests.
+Configuration changes revoke existing player links; relink after changing the
+Plex server or credentials. Timing reports outside the media duration are
+rejected instead of triggering corrections. Physical player and remote
+participant authorization tests remain required before release.

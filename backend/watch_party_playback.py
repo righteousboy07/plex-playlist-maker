@@ -14,7 +14,7 @@ from typing import Callable
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from watch_party import RoomError, RoomRegistry
 
@@ -25,6 +25,15 @@ REQUEST_TIMEOUT = 4
 DRIFT_THRESHOLD_MS = 1500
 SEEK_COOLDOWN_SECONDS = 5.0
 MAX_FAILURES = 3
+
+
+def valid_player_id(value: str) -> bool:
+    return bool(PLAYER_ID.fullmatch(value)) and value not in {".", ".."}
+
+
+class ConfigurationChanged(RuntimeError):
+    """The Plex connection was changed; never reuse the previous credential."""
+
 
 
 @dataclass(frozen=True)
@@ -54,18 +63,28 @@ class CompanionPlayer:
     timeline XML (no SDK timeline cache). No direct requests to client IPs.
     """
 
-    def __init__(self, server, info: PlayerInfo):
+    def __init__(self, server, info: PlayerInfo, configuration_stamp=None, initial_stamp=None):
         self.server = server
         self.info = info
+        self.configuration_stamp = configuration_stamp
+        self.initial_stamp = initial_stamp
         self._command_id = int(time.time() * 1000) % 2_000_000_000
 
     def _send(self, command: str, **params):
+        if self.configuration_stamp is not None:
+            try:
+                current_stamp = self.configuration_stamp()
+            except OSError as exc:
+                raise ConfigurationChanged("Plex connection configuration unavailable.") from exc
+            if current_stamp != self.initial_stamp:
+                raise ConfigurationChanged("Plex connection configuration changed.")
         self._command_id += 1
         key = f"/player/{command}?{urlencode({**params, 'commandID': self._command_id})}"
         response = self.server.query(
             key,
             headers={"X-Plex-Target-Client-Identifier": self.info.id},
             timeout=REQUEST_TIMEOUT,
+            allow_redirects=False,
         )
         if response is not None and getattr(response, "tag", "") == "Response":
             code = response.attrib.get("code", "200")
@@ -106,18 +125,20 @@ class CompanionPlayer:
 
 
 class PlexCompanionDiscovery:
-    def __init__(self, connect):
+    def __init__(self, connect, configuration_stamp=None):
         self._connect = connect
+        self._configuration_stamp = configuration_stamp
 
     def _discover(self, server_id: str):
         try:
+            stamp = self._configuration_stamp() if self._configuration_stamp else None
             server = self._connect()
             if str(server.machineIdentifier) != server_id:
                 raise RoomError(409, "The configured Plex server has changed.")
             candidates = {}
             for client in server.clients():
                 identifier = str(getattr(client, "machineIdentifier", "") or "")
-                if not PLAYER_ID.fullmatch(identifier):
+                if not valid_player_id(identifier):
                     continue
                 caps = getattr(client, "protocolCapabilities", []) or []
                 if isinstance(caps, str):
@@ -127,21 +148,23 @@ class PlexCompanionDiscovery:
                 info = PlayerInfo(identifier, str(getattr(client, "title", "") or "Plex player")[:120],
                                   str(getattr(client, "platform", "") or getattr(client, "product", "") or "Plex")[:80])
                 candidates[identifier] = info
-            return server, candidates
+            if self._configuration_stamp and self._configuration_stamp() != stamp:
+                raise RoomError(409, "The Plex connection changed during discovery. Try again.")
+            return server, candidates, stamp
         except RoomError:
             raise
         except (Exception, SystemExit) as exc:
             raise RoomError(503, "Could not discover Plex Companion players.") from exc
 
     def list(self, server_id: str) -> list[PlayerInfo]:
-        _, candidates = self._discover(server_id)
+        _, candidates, _ = self._discover(server_id)
         return list(candidates.values())
 
     def connect_player(self, server_id: str, player_id: str) -> CompanionPlayer:
-        server, candidates = self._discover(server_id)
+        server, candidates, stamp = self._discover(server_id)
         if player_id not in candidates:
             raise RoomError(404, "Player is not available for Plex Companion control.")
-        return CompanionPlayer(server, candidates[player_id])
+        return CompanionPlayer(server, candidates[player_id], self._configuration_stamp, stamp)
 
 
 @dataclass
@@ -182,6 +205,7 @@ class PlaybackCoordinator:
         media = room["media"]
         return (observation.server_id == media["server_id"]
                 and observation.rating_key == media["rating_key"]
+                and 0 <= observation.position_ms <= media["duration_ms"] + 5000
                 and (queue_id is None or observation.queue_id == queue_id))
 
     def _payload(self, link: LinkedPlayer) -> dict:
@@ -213,7 +237,7 @@ class PlaybackCoordinator:
     def attach(self, room_id: str, player_id: str, consent_confirmed: bool) -> dict:
         if not consent_confirmed:
             raise RoomError(422, "Confirm the viewer has agreed to synchronize this device.")
-        if not PLAYER_ID.fullmatch(player_id):
+        if not valid_player_id(player_id):
             raise RoomError(422, "Invalid player identifier.")
         room = self.rooms.get(room_id)
         if room["state"] == "ended":
@@ -384,6 +408,8 @@ class PlaybackCoordinator:
             self._update(link, status="correcting", last_command_revision=playback_revision, failures=0)
         except RoomError:
             self._release(link, "room_expired")
+        except ConfigurationChanged:
+            self._release(link, "configuration_changed")
         except Exception:
             # Never expose raw Plex exceptions; server responses can contain URLs or tokens.
             with self._lock:
@@ -398,7 +424,7 @@ class PlaybackCoordinator:
 
 class LinkPlayerRequest(BaseModel):
     player_id: str = Field(min_length=1, max_length=128)
-    consent_confirmed: bool = False
+    consent_confirmed: StrictBool = False
 
 
 def playback_router(coordinator: PlaybackCoordinator, authorize_host: Callable) -> APIRouter:

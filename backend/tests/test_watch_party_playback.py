@@ -45,10 +45,13 @@ class FakeServer:
                             protocolCapabilities=["navigation"]),
             SimpleNamespace(machineIdentifier="not/a/device", title="Unsafe ID", platform="TV",
                             protocolCapabilities=["timeline", "playback"]),
+            SimpleNamespace(machineIdentifier="..", title="Unsafe path segment", platform="TV",
+                            protocolCapabilities=["timeline", "playback"]),
         ]
 
-    def query(self, path, headers, timeout):
+    def query(self, path, headers, timeout, allow_redirects):
         assert timeout == 4
+        assert allow_redirects is False
         identifier = headers["X-Plex-Target-Client-Identifier"]
         assert set(headers) == {"X-Plex-Target-Client-Identifier"}
         uri = urlsplit(path)
@@ -175,6 +178,25 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(len(self.server.commands), count)
         self.assertEqual(tv.status, "in_sync")
 
+    def test_changed_server_configuration_revokes_link_before_any_command(self):
+        stamp = [1]
+        self.coordinator.discovery = PlexCompanionDiscovery(lambda: self.server, lambda: stamp[0])
+        tv = self.attach()
+        self.command("play")
+        stamp[0] = 2
+        self.step(tv)
+        self.assertTrue(tv.stop.is_set())
+        self.assertEqual(tv.status, "configuration_changed")
+        self.assertEqual(self.server.commands, [])
+
+    def test_out_of_range_observation_releases_device(self):
+        tv = self.attach()
+        self.command("play")
+        self.server.devices["tv-1"]["time"] = 999_999_999
+        self.step(tv)
+        self.assertTrue(tv.stop.is_set())
+        self.assertEqual(self.server.commands, [])
+
     def test_wrong_media_or_queue_releases_without_commands(self):
         tv = self.attach()
         self.command("play")
@@ -260,6 +282,8 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(client.post(path + "/players", json=body).status_code, 401)
         self.assertEqual(client.delete(path + "/players/tv-1").status_code, 401)
         headers = {"X-Plex-Curator-Key": "test-key"}
+        self.assertEqual(client.post(path + "/players", headers=headers,
+                                     json={"player_id": "tv-1", "consent_confirmed": "yes"}).status_code, 422)
         self.assertEqual(client.post(path + "/players", headers=headers, json=body).status_code, 201)
         self.assertEqual(client.get(path + "/players", headers=headers).json()["players"][0]["status"], "linked")
         self.assertEqual(client.delete(path + "/players/tv-1", headers=headers).status_code, 200)
@@ -273,14 +297,15 @@ class PlaybackTests(unittest.TestCase):
         # this test; no live server, tokens or files are needed.
         api.app.dependency_overrides[api.require_api_key] = lambda: True
         try:
-            client = TestClient(api.app)
+            client = TestClient(api.app, base_url="http://127.0.0.1")
             cap = client.get("/api/v1/watch-party/capabilities")
             self.assertEqual(cap.status_code, 200)
+            self.assertEqual(client.get("/api/v1/ping", headers={"Host": "untrusted.example"}).status_code, 400)
             self.assertTrue(cap.json()["playback_control"])
             self.assertEqual(cap.json()["playback_mode"], "plex_companion_local_beta")
             self.assertFalse(cap.json()["remote_join"])
             self.assertEqual(cap.json()["apple_tv"], "planned")
-            paths = {route.path for route in api.app.routes}
+            paths = set(api.app.openapi()["paths"])
             self.assertIn("/api/v1/watch-party/rooms/{room_id}/available-players", paths)
             self.assertIn("/api/v1/watch-party/rooms/{room_id}/players", paths)
         finally:

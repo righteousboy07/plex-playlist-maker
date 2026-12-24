@@ -244,13 +244,13 @@ class RoomRegistry:
 
 class CreateRoomRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    rating_key: int = Field(gt=0)
+    rating_key: int = Field(gt=0, strict=True)
 
 
 class CommandRequest(BaseModel):
     action: Literal["play", "pause", "seek", "end"]
-    expected_revision: int = Field(ge=0)
-    position_ms: int | None = Field(default=None, ge=0)
+    expected_revision: int = Field(ge=0, strict=True)
+    position_ms: int | None = Field(default=None, ge=0, strict=True)
 
 
 def host_router(registry: RoomRegistry, authorize_host: Callable, resolve_media: Callable[[int], Media], *, native_playback: bool = False) -> APIRouter:
@@ -285,6 +285,8 @@ def host_router(registry: RoomRegistry, authorize_host: Callable, resolve_media:
 
     @router.post("/rooms", status_code=201)
     def create(request: CreateRoomRequest):
+        if not request.name.strip():
+            raise HTTPException(status_code=422, detail="Enter a room name.")
         media = resolve_media(request.rating_key)
         return call(registry.create, request.name, media)
 

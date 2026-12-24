@@ -99,6 +99,9 @@ echo "Building self-contained backend executables..."
 python3 -m venv "$PYENV"
 "$PYENV/bin/python" -m pip install --upgrade pip
 "$PYENV/bin/python" -m pip install -r "$ROOT/backend/requirements-build.txt"
+if [[ "${CI:-}" == "true" || "${PLEX_CURATOR_AUDIT_DEPENDENCIES:-0}" == "1" ]]; then
+  bash "$ROOT/scripts/audit-python-environment.sh" "$PYENV/bin/python"
+fi
 
 PYINSTALLER="$PYENV/bin/pyinstaller"
 
