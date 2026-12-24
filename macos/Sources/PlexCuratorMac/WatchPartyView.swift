@@ -35,7 +35,37 @@ struct WatchPartyRemoveResponse: Decodable {
     let ok: Bool
 }
 
-/// Local host controls for the room-clock prototype, not a media player.
+struct WatchPartyAvailablePlayer: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let platform: String
+}
+
+struct WatchPartyLinkedPlayer: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let platform: String
+    let status: String
+    let positionMs: Int?
+    let driftMs: Int?
+    let failureCount: Int
+    let active: Bool
+}
+
+struct WatchPartyAvailablePlayersResponse: Decodable {
+    let players: [WatchPartyAvailablePlayer]
+}
+
+struct WatchPartyLinkedPlayersResponse: Decodable {
+    let players: [WatchPartyLinkedPlayer]
+}
+
+struct WatchPartyLinkRequest: Encodable {
+    let playerId: String
+    let consentConfirmed: Bool
+}
+
+/// Local host controls for opted-in, compatible Plex Companion players.
 struct WatchPartyView: View {
     private let api = APIClient()
     @State private var rooms: [WatchPartyRoom] = []
@@ -48,6 +78,15 @@ struct WatchPartyView: View {
     @State private var busy = false
     @State private var errorMessage: String?
     @State private var loaded = false
+    @State private var availablePlayers: [WatchPartyAvailablePlayer] = []
+    @State private var linkedPlayers: [WatchPartyLinkedPlayer] = []
+    @State private var viewerConsent = false
+    @State private var discovered = false
+    @State private var playerStatusError: String?
+
+    private var activePlayerCount: Int {
+        linkedPlayers.filter { $0.active }.count
+    }
 
     private var selectedRoom: WatchPartyRoom? {
         rooms.first { $0.id == selectedRoomID }
@@ -63,7 +102,7 @@ struct WatchPartyView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Watch Party").font(.title2.bold())
-                        Text("Manage local watch rooms and their shared playback clock.")
+                        Text("Synchronize opted-in Plex players from a shared room timeline.")
                             .foregroundColor(.secondary)
                     }
                     Spacer()
@@ -71,7 +110,7 @@ struct WatchPartyView: View {
                         .disabled(busy)
                 }
 
-                Label("Prototype: controls update the room clock only. Remote joining and Apple TV playback are not enabled.", systemImage: "info.circle")
+                Label("Local playback beta. Each viewer must first open the same title in their Plex app. Remote rooms and Apple TV compatibility are not yet verified.", systemImage: "info.circle")
                     .font(.callout)
                     .foregroundColor(.secondary)
 
@@ -123,8 +162,7 @@ struct WatchPartyView: View {
                         }
                         ForEach(rooms) { room in
                             Button {
-                                selectedRoomID = room.id
-                                seekSeconds = ""
+                                selectRoom(room.id)
                             } label: {
                                 HStack {
                                     Image(systemName: selectedRoomID == room.id ? "checkmark.circle.fill" : "circle")
@@ -144,7 +182,8 @@ struct WatchPartyView: View {
                 }
 
                 if let room = selectedRoom {
-                    GroupBox("Room clock") {
+                    playerControls(room)
+                    GroupBox("Synchronized playback") {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(room.name).font(.headline)
                             Text(room.media.title).foregroundColor(.secondary)
@@ -157,15 +196,15 @@ struct WatchPartyView: View {
                                 }
                             } else {
                                 HStack {
-                                    Button("Play clock") { Task { await send(room, action: "play") } }
-                                        .disabled(room.state == "playing")
-                                    Button("Pause clock") { Task { await send(room, action: "pause") } }
+                                    Button("Play together") { Task { await send(room, action: "play") } }
+                                        .disabled(room.state == "playing" || activePlayerCount == 0)
+                                    Button("Pause together") { Task { await send(room, action: "pause") } }
                                         .disabled(room.state == "paused" || room.state == "lobby")
                                     Button("End room", role: .destructive) { Task { await send(room, action: "end") } }
                                 }
                                 HStack {
                                     TextField("Seek to seconds", text: $seekSeconds)
-                                    Button("Seek clock") {
+                                    Button("Seek together") {
                                         if let seconds = Int(seekSeconds), seconds >= 0, seconds <= Int.max / 1000 {
                                             Task { await send(room, action: "seek", position: seconds * 1000) }
                                         }
@@ -173,7 +212,7 @@ struct WatchPartyView: View {
                                     .disabled(Int(seekSeconds).map { $0 >= 0 && $0 <= Int.max / 1000 && $0 * 1000 < room.media.durationMs } != true)
                                 }
                             }
-                            Text("Refresh to sample the latest authoritative position.")
+                            Text("Commands apply to linked players only. Status is confirmed by subsequent player timeline reports. End room releases control without stopping the players.")
                                 .font(.caption).foregroundColor(.secondary)
                         }
                         .padding(6)
@@ -184,7 +223,158 @@ struct WatchPartyView: View {
             }
             .padding(24)
         }
-        .task { await refresh() }
+        .task {
+            await refresh()
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) }
+                catch { break }
+                if !Task.isCancelled { await pollRoomStatus() }
+            }
+        }
+    }
+
+    private func playerControls(_ room: WatchPartyRoom) -> some View {
+        GroupBox("Plex players") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("\(activePlayerCount) linked")
+                    .font(.headline)
+                Text("Open this exact movie or episode on each device, start or pause it, then find players. Link only devices whose viewers have agreed to Curator controlling playback.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if let playerStatusError {
+                    Text(playerStatusError).font(.caption).foregroundColor(.red)
+                }
+                if room.state != "ended" {
+                    Button("Find compatible players") { Task { await discover(room) } }
+                        .disabled(busy)
+                    if discovered && availablePlayers.isEmpty {
+                        Text("No compatible players discovered. Open Plex on the device and try again.")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    if !availablePlayers.isEmpty {
+                        Toggle("Viewer has agreed to link this player", isOn: $viewerConsent)
+                            .disabled(busy)
+                        ForEach(availablePlayers) { player in
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(player.name)
+                                    Text(player.platform).font(.caption).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button("Link") { Task { await link(room, player: player) } }
+                                    .disabled(busy || !viewerConsent || linkedPlayers.contains { $0.id == player.id && $0.active })
+                            }
+                        }
+                    }
+                }
+                ForEach(linkedPlayers) { player in
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(player.name).fontWeight(.medium)
+                            Text("\(player.platform) · \(statusLabel(player.status))")
+                                .font(.caption)
+                                .foregroundColor(player.status == "in_sync" ? .green : .secondary)
+                            if let drift = player.driftMs {
+                                Text("Drift: \(Double(drift) / 1000, specifier: "%+.1f") s")
+                                    .font(.caption)
+                            }
+                            if let position = player.positionMs {
+                                Text("Player: \(formatTime(position))")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("Unlink") { Task { await unlink(room, player: player) } }
+                            .disabled(busy)
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private func statusLabel(_ status: String) -> String {
+        switch status {
+        case "in_sync": return "In sync"
+        case "correcting": return "Synchronizing"
+        case "linked": return "Linked; waiting for timeline"
+        case "buffering": return "Buffering"
+        case "unreachable": return "Temporarily unreachable"
+        case "disconnected": return "Disconnected; link again"
+        case "media_changed_or_unavailable": return "Media changed or unavailable; link again"
+        case "room_ended": return "Room ended"
+        case "room_expired": return "Room expired"
+        default: return status.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    private func selectRoom(_ id: String?) {
+        if selectedRoomID != id {
+            selectedRoomID = id
+            availablePlayers = []
+            linkedPlayers = []
+            playerStatusError = nil
+            viewerConsent = false
+            discovered = false
+            seekSeconds = ""
+        }
+    }
+
+    @MainActor
+    private func reloadPlayers() async throws {
+        guard let id = selectedRoomID else { return }
+        let response = try await api.watchPartyLinkedPlayers(roomID: id)
+        if selectedRoomID == id {
+            linkedPlayers = response.players
+            playerStatusError = nil
+        }
+    }
+
+    @MainActor
+    private func pollRoomStatus() async {
+        guard !busy else { return }
+        // Preserve actionable errors from manual actions; background status
+        // failures have a separate message and never claim devices are synced.
+        busy = true
+        defer { busy = false }
+        do {
+            try await reloadRooms()
+            try await reloadPlayers()
+        } catch {
+            linkedPlayers = []
+            playerStatusError = "Live player status unavailable. Refresh or check the local API."
+        }
+    }
+
+    @MainActor
+    private func discover(_ room: WatchPartyRoom) async {
+        await perform {
+            guard selectedRoomID == room.id else { return }
+            viewerConsent = false
+            availablePlayers = []
+            discovered = false
+            availablePlayers = try await api.watchPartyAvailablePlayers(roomID: room.id).players
+            discovered = true
+            try await reloadPlayers()
+        }
+    }
+
+    @MainActor
+    private func link(_ room: WatchPartyRoom, player: WatchPartyAvailablePlayer) async {
+        guard selectedRoomID == room.id, viewerConsent else { return }
+        await perform {
+            defer { viewerConsent = false }
+            _ = try await api.linkWatchPartyPlayer(roomID: room.id, playerID: player.id)
+            try await reloadPlayers()
+        }
+    }
+
+    @MainActor
+    private func unlink(_ room: WatchPartyRoom, player: WatchPartyLinkedPlayer) async {
+        await perform {
+            _ = try await api.unlinkWatchPartyPlayer(roomID: room.id, playerID: player.id)
+            try await reloadPlayers()
+        }
     }
 
     private func formatTime(_ milliseconds: Int) -> String {
@@ -210,13 +400,16 @@ struct WatchPartyView: View {
         rooms = try await api.watchPartyRooms().rooms
         loaded = true
         if !rooms.contains(where: { $0.id == selectedRoomID }) {
-            selectedRoomID = rooms.first?.id
+            selectRoom(rooms.first?.id)
         }
     }
 
     @MainActor
     private func refresh() async {
-        await perform { try await reloadRooms() }
+        await perform {
+            try await reloadRooms()
+            try await reloadPlayers()
+        }
     }
 
     @MainActor
@@ -237,7 +430,7 @@ struct WatchPartyView: View {
         await perform {
             let room = try await api.createWatchPartyRoom(name: roomName, ratingKey: key)
             rooms.append(room)
-            selectedRoomID = room.id
+            selectRoom(room.id)
             roomName = ""
             selectedMediaKey = nil
             results = []
@@ -252,6 +445,7 @@ struct WatchPartyView: View {
                 if let index = rooms.firstIndex(where: { $0.id == updated.id }) {
                     rooms[index] = updated
                 }
+                try await reloadPlayers()
             } catch {
                 try? await reloadRooms()
                 throw error
@@ -264,6 +458,7 @@ struct WatchPartyView: View {
         await perform {
             _ = try await api.removeWatchPartyRoom(id: room.id)
             try await reloadRooms()
+            try await reloadPlayers()
         }
     }
 }

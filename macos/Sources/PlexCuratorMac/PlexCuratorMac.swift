@@ -1130,6 +1130,23 @@ final class APIClient {
         try await request("/api/v1/watch-party/rooms/\(id)", method: "DELETE", authenticated: true)
     }
 
+    func watchPartyAvailablePlayers(roomID: String) async throws -> WatchPartyAvailablePlayersResponse {
+        try await request("/api/v1/watch-party/rooms/\(roomID)/available-players", authenticated: true)
+    }
+
+    func watchPartyLinkedPlayers(roomID: String) async throws -> WatchPartyLinkedPlayersResponse {
+        try await request("/api/v1/watch-party/rooms/\(roomID)/players", authenticated: true)
+    }
+
+    func linkWatchPartyPlayer(roomID: String, playerID: String) async throws -> WatchPartyLinkedPlayer {
+        let body = try encoder.encode(WatchPartyLinkRequest(playerId: playerID, consentConfirmed: true))
+        return try await request("/api/v1/watch-party/rooms/\(roomID)/players", method: "POST", body: body, authenticated: true, timeout: 45)
+    }
+
+    func unlinkWatchPartyPlayer(roomID: String, playerID: String) async throws -> WatchPartyRemoveResponse {
+        try await request("/api/v1/watch-party/rooms/\(roomID)/players/\(playerID)", method: "DELETE", authenticated: true)
+    }
+
     func ping() async throws -> PingResponse {
         try await request("/api/v1/ping")
     }

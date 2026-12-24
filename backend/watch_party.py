@@ -46,6 +46,8 @@ class Room:
     position_ms: int = 0
     state: str = "lobby"
     revision: int = 0
+    playback_revision: int = 0
+    last_action: str | None = None
     members: dict[str, Participant] = field(default_factory=dict)
 
 
@@ -100,12 +102,16 @@ class RoomRegistry:
             room.anchor_at = now
             room.state = "ended"
             room.revision += 1
+            room.playback_revision += 1
+            room.last_action = "end"
 
     def _snapshot(self, room: Room, now: float) -> dict:
         return {
             "id": room.room_id,
             "name": room.name,
             "revision": room.revision,
+            "playback_revision": room.playback_revision,
+            "last_action": room.last_action,
             "state": room.state,
             "position_ms": self._position(room, now),
             "server_time_ms": int(self._wall_clock() * 1000),
@@ -174,6 +180,8 @@ class RoomRegistry:
             room.position_ms = current
             room.anchor_at = now
             room.revision += 1
+            room.playback_revision += 1
+            room.last_action = action
             return self._snapshot(room, now)
 
     def remove(self, room_id: str):
@@ -245,7 +253,7 @@ class CommandRequest(BaseModel):
     position_ms: int | None = Field(default=None, ge=0)
 
 
-def host_router(registry: RoomRegistry, authorize_host: Callable, resolve_media: Callable[[int], Media]) -> APIRouter:
+def host_router(registry: RoomRegistry, authorize_host: Callable, resolve_media: Callable[[int], Media], *, native_playback: bool = False) -> APIRouter:
     router = APIRouter(
         prefix="/api/v1/watch-party",
         tags=["Watch Party (local prototype)"],
@@ -264,7 +272,9 @@ def host_router(registry: RoomRegistry, authorize_host: Callable, resolve_media:
             "protocol_version": 1,
             "host_rooms": True,
             "remote_join": False,
-            "playback_control": False,
+            "playback_control": native_playback,
+            "playback_mode": "plex_companion_local_beta" if native_playback else "clock_only",
+            "requires_manual_media_start": True,
             "apple_tv": "planned",
             "session_storage": "memory",
         }

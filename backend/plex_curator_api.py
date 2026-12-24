@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 import plex_curator as core
 from watch_party import Media as WatchPartyMedia, RoomRegistry, host_router
+from watch_party_playback import PlaybackCoordinator, PlexCompanionDiscovery, playback_router
 
 API_VERSION = "1.17"
 API_KEY_FILE = core.CONFIG_DIR / "api.key"
@@ -2788,4 +2789,7 @@ def _resolve_watch_party_media(rating_key: int) -> WatchPartyMedia:
         raise HTTPException(status_code=422, detail="Media has no usable playback identity or duration.") from exc
 
 
-app.include_router(host_router(_watch_party_rooms, require_api_key, _resolve_watch_party_media))
+_watch_party_playback = PlaybackCoordinator(_watch_party_rooms, PlexCompanionDiscovery(core.connect))
+app.include_router(host_router(_watch_party_rooms, require_api_key, _resolve_watch_party_media, native_playback=True))
+app.include_router(playback_router(_watch_party_playback, require_api_key))
+app.router.add_event_handler("shutdown", _watch_party_playback.close)
